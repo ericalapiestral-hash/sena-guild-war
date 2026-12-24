@@ -926,6 +926,39 @@ tbody tr:hover td { background: var(--surface-2); }
 
 /* ---- 통계 요약 ---- */
 .stats-desc { word-break: keep-all; overflow-wrap: anywhere; }
+.round-archive { margin-bottom: 14px; }
+.round-archive-head { margin-bottom: 8px; }
+.round-folders {
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.round-folder-level {
+  display: grid;
+  grid-template-columns: 2.35rem minmax(0, 1fr);
+  gap: 6px;
+  align-items: start;
+}
+.round-folder-label { padding-top: 5px; color: var(--text-2); font-size: 0.86rem; font-weight: 600; }
+.round-folder-options { gap: 6px; }
+.round-folder-options button { max-width: 100%; overflow-wrap: anywhere; }
+.round-folder-branch { margin: 6px 0 0 4px; padding-left: 9px; border-left: 1px solid var(--border-2); }
+.round-folder[aria-pressed='true'] {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: var(--accent-dim);
+  font-weight: 700;
+}
+.round-form, .round-form label, .round-date-field { display: grid; gap: 6px; }
+.round-form { gap: 14px; }
+.round-form input { width: 100%; min-width: 0; }
+.round-form-actions { justify-content: flex-end; }
+@media (max-width: 480px) {
+  .round-folder-level { grid-template-columns: 2rem minmax(0, 1fr); }
+  .round-folder-options button { padding-inline: 8px; }
+}
+
 .stat-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

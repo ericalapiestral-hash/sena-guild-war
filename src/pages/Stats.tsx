@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import html2canvas from 'html2canvas'
 import { Modal } from '../components/Modal'
+import { StatRoundBrowser } from '../components/StatRoundBrowser'
 import type { CutlineGuide, StatEntry, StatRound, UserData } from '../types'
 import {
   activeMembers, excludedMembers, hiddenNames, newId, rosterNames, todayLocal, update, useGuildName, useUserData,
@@ -12,7 +13,7 @@ import { Markdown } from '../components/Markdown'
 import { DESTROYER_GUIDES } from '../data/destroyerGuide'
 import {
   Diff, RankMove, WEEKDAYS, byRank, destroyerRanker, fmt, midCompare, midUnit, perHit, tierShort, todayWeekday,
-  weekRankMap, weekTotals,
+  roundDate, weekRankMap, weekTotals,
 } from '../lib/stat'
 import { ScoreImport } from '../components/ScoreImport'
 
@@ -112,6 +113,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
   const [view, setView] = useState<'stats' | 'guide'>('stats')
 
   const [selId, setSelId] = useState<string | null>(null)
+  const [roundEditor, setRoundEditor] = useState<StatRound | 'new' | null>(null)
   const [day, setDay] = useState<string>(todayWeekday())
   const [outputActions, setOutputActions] = useState<HTMLDivElement | null>(null)
   /**
@@ -126,6 +128,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
    */
   const [weekView, setWeekView] = useState(false)
   const current = rounds.find((r) => r.id === selId) ?? rounds[rounds.length - 1] ?? null
+  const currentDate = roundDate(current?.date)
   /**
    * 파괴신 출력 기준 — **고른 시즌에만** 붙는다.
    * ★ 시즌을 가리지 않고 기억했더니, 끝난 시즌에서 '최종 점수 등수' 를 고른 뒤 진행 중인
@@ -172,16 +175,19 @@ export function StatsPage({ kind }: { kind: Kind }) {
     patchRounds((rs) => { const r = rs.find((x) => x.id === roundId); if (r) fn(r) })
   }
 
-  function addRound() {
-    const label = prompt(`${cfg.roundName} 이름을 입력하세요. (예: ${cfg.byDay ? '7월 2주 / 시즌 12' : '1회차 / 시즌 12'})`)?.trim()
-    if (!label) return
-    const id = newId(kind)
-    patchRounds((rs) => rs.push({ id, label, date: todayLocal(), entries: [], ...(cfg.byDay ? { days: {} } : {}) }))
-    setSelId(id)
-  }
-  function renameRound(r: StatRound) {
-    const label = prompt(`${cfg.roundName} 이름 변경`, r.label)?.trim()
-    if (label) patchRound(r.id, (x) => { x.label = label })
+  function saveRound(label: string, date?: string) {
+    if (roundEditor === 'new') {
+      const id = newId(kind)
+      patchRounds((rs) => rs.push({ id, label, date, entries: [], ...(cfg.byDay ? { days: {} } : {}) }))
+      setSelId(id)
+    } else if (roundEditor) {
+      patchRound(roundEditor.id, (r) => {
+        r.label = label
+        if (date) r.date = date
+        else delete r.date
+      })
+    }
+    setRoundEditor(null)
   }
   function deleteRound(r: StatRound) {
     if (!confirm(`'${r.label}' ${cfg.roundName}를 삭제할까요? (기록 전체가 사라져요)`)) return
@@ -329,19 +335,16 @@ export function StatsPage({ kind }: { kind: Kind }) {
         <>
       <p className="page-desc stats-desc">{cfg.desc}</p>
 
-      <div className="row" style={{ marginBottom: 12 }}>
-        {rounds.map((r) => (
-          <button key={r.id} className={`small ${current?.id === r.id ? 'primary' : ''}`} onClick={() => setSelId(r.id)}>
-            {r.label}
-          </button>
-        ))}
-        {rounds.length === 0 && <span className="muted">아직 {cfg.roundName}가 없어요.</span>}
-        <span className="spacer" />
-        {admin ? (
-          <button className="primary" onClick={addRound}>+ 새 {cfg.roundName}</button>
-        ) : (
-          <span className="muted">🔒 입력·수정은 운영진만</span>
-        )}
+      <div className="round-archive">
+        <div className="row between round-archive-head">
+          <strong>기록 찾기</strong>
+          {admin ? (
+            <button className="small primary" onClick={() => setRoundEditor('new')}>+ 새 {cfg.roundName}</button>
+          ) : (
+            <span className="muted">🔒 입력·수정은 운영진만</span>
+          )}
+        </div>
+        {current && <StatRoundBrowser rounds={rounds} current={current} roundName={cfg.roundName} onSelect={setSelId} />}
       </div>
 
       {!current ? (
@@ -351,7 +354,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
           <div className="row between">
             <div>
               <strong style={{ fontSize: '1.1rem' }}>{current.label}</strong>
-              {current.date && <span className="muted" style={{ marginLeft: 8 }}>기록 시작 {current.date}</span>}
+              {currentDate && <span className="muted" style={{ marginLeft: 8 }}>기록 시작 {currentDate}</span>}
             </div>
             <div className="row">
               {/* 파괴신은 뽑기 전에 기준(1회·3회·최종 등수)을 고른다 */}
@@ -361,7 +364,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
               </div>
               {admin && (
                 <div className="row">
-                  <button className="small" onClick={() => renameRound(current)}>이름변경</button>
+                  <button className="small" onClick={() => setRoundEditor(current)}>이름·날짜 변경</button>
                   <button className="small danger" onClick={() => deleteRound(current)}>{cfg.roundName}삭제</button>
                 </div>
               )}
@@ -448,6 +451,15 @@ export function StatsPage({ kind }: { kind: Kind }) {
         document.body,
       )}
 
+      {admin && roundEditor && (
+        <StatRoundForm
+          roundName={cfg.roundName}
+          round={roundEditor === 'new' ? undefined : roundEditor}
+          onClose={() => setRoundEditor(null)}
+          onSave={saveRound}
+        />
+      )}
+
       {choosing && current && (
         <Modal
           title={choosing === 'print' ? '어떤 기준으로 인쇄할까요?' : '어떤 기준으로 이미지를 만들까요?'}
@@ -474,6 +486,43 @@ export function StatsPage({ kind }: { kind: Kind }) {
         </>
       )}
     </div>
+  )
+}
+
+function StatRoundForm({ roundName, round, onClose, onSave }: {
+  roundName: string
+  round?: StatRound
+  onClose: () => void
+  onSave: (label: string, date?: string) => void
+}) {
+  const [label, setLabel] = useState(round?.label ?? '')
+  const [date, setDate] = useState(round ? roundDate(round.date) ?? '' : todayLocal())
+
+  return (
+    <Modal title={round ? `${roundName} 이름·날짜 변경` : `새 ${roundName}`} onClose={onClose}>
+      <form className="round-form" onSubmit={(event) => {
+        event.preventDefault()
+        if (label.trim()) onSave(label.trim(), roundDate(date))
+      }}>
+        <label>
+          {roundName} 이름
+          <input required autoFocus value={label} onChange={(event) => setLabel(event.target.value)}
+            placeholder={roundName === '주차' ? '예: 7월 2주' : '예: 시즌 12'} />
+        </label>
+        <div className="round-date-field">
+          <label>
+            기록 시작일
+            <input type="date" min="0001-01-01" max="9999-12-31" aria-describedby="round-folder-date"
+              value={date} onChange={(event) => setDate(event.target.value)} />
+          </label>
+          <small className="muted" id="round-folder-date">이 날짜의 연도와 월에 표시돼요.</small>
+        </div>
+        <div className="row round-form-actions">
+          <button type="button" onClick={onClose}>취소</button>
+          <button type="submit" className="primary" disabled={!label.trim()}>저장</button>
+        </div>
+      </form>
+    </Modal>
   )
 }
 
