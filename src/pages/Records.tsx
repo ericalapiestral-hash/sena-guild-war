@@ -1,6 +1,6 @@
 import { useId, useState } from 'react'
 import { Icon } from '../components/Icon'
-import { Delta, fmt, roundDate, WEEKDAYS } from '../lib/stat'
+import { Delta, fmt, periodEnd, roundDate, roundPeriod, WEEKDAYS } from '../lib/stat'
 import { datedRecords, RECORD_LABELS, recordRoute, recordSummary, type DestroyerSeries, type RecordKind } from '../lib/records'
 import { hiddenNames, rosterNames, todayLocal, useUserData } from '../store'
 
@@ -105,7 +105,10 @@ export function RecordCalendar() {
             return (
               <a className="ledger-entry" key={kind + round.id} href={`#/${recordRoute(kind, round)}`}>
                 <span className="ledger-date">{date?.slice(-2) ?? '—'}</span>
-                <span><small>{RECORD_LABELS[kind]}</small><b>{round.label}</b></span>
+                <span>
+                  <small>{RECORD_LABELS[kind]}</small><b>{round.label}</b>
+                  {periodEnd(date, round.endDate) && <small className="ledger-period">{roundPeriod(round)}</small>}
+                </span>
                 <span className="ledger-total">{summary.rows.length ? fmt(summary.total) : '—'}
                   <small>{kind === 'siege' ? '주간 합계' : '시즌 최종'}</small>
                 </span>

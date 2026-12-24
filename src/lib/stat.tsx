@@ -11,6 +11,26 @@ export function roundDate(value: unknown): string | undefined {
   if (Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value) return value
 }
 
+export function siegeWeekLabel(value?: string): string | undefined {
+  const date = roundDate(value)
+  if (!date) return
+  const first = new Date(date.slice(0, 7) + '-01T00:00:00Z')
+  const mondayOffset = (first.getUTCDay() + 6) % 7
+  const week = Math.floor((mondayOffset + Number(date.slice(8)) - 1) / 7) + 1
+  return `${first.getUTCMonth() + 1}월 ${week}주`
+}
+
+export function periodEnd(start?: string, value?: string): string | undefined {
+  const end = roundDate(value)
+  return start && end && end >= start ? end : undefined
+}
+
+export function roundPeriod(round: Pick<StatRound, 'date' | 'endDate'>): string | undefined {
+  const start = roundDate(round.date)
+  const end = periodEnd(start, round.endDate)
+  return start && end && start !== end ? `${start} ~ ${end}` : start
+}
+
 export const fmt = (n?: number): string =>
   typeof n === 'number' && !Number.isNaN(n) ? n.toLocaleString() : '-'
 

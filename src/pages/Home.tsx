@@ -10,7 +10,7 @@ import { RECORD_LABELS, recordRoute } from '../lib/records'
 import { DeckNames } from '../components/HeroSelect'
 import {
   Delta, WEEKDAYS, byRank, cutlineFor, destroyerRanker, effOf, fmt, lastFilled, latestDayWithData, midCompare,
-  midShown, perHit, roundDate, tierMap, tierShort, weekTotals,
+  midShown, perHit, roundPeriod, tierMap, tierShort, weekTotals,
 } from '../lib/stat'
 
 const HOME_TABS = ['siege', 'destroyer', 'counters'] as const
@@ -27,7 +27,7 @@ export function HomePage({ staff }: { staff: boolean }) {
   const round = slide === 'counters' ? undefined : lastFilled(
     slide === 'siege' ? data.siegeRounds : data.destroyerRounds, slide === 'siege',
   ).round
-  const date = roundDate(round?.date)
+  const date = round ? roundPeriod(round) : undefined
   const roster = new Set(rosterNames(data.members))
   const scored = slide === 'siege' ? Object.values(round?.days ?? {}).flat() : round?.entries ?? []
   const participants = new Set(scored.filter((entry) =>

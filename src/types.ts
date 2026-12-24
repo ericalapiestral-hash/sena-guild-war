@@ -153,8 +153,10 @@ export interface StatRound {
   id: string
   /** 예: '1회차', '7월 2주', '시즌 12' */
   label: string
-  /** 기록일 YYYY-MM-DD */
+  /** 기록 시작일 YYYY-MM-DD — 보관함에서 연도와 월을 정하는 기준 */
   date?: string
+  /** 공성전 기록 종료일 YYYY-MM-DD (기간을 선택한 기록에만 있음) */
+  endDate?: string
   /** 단일 기록 (파괴신 등 회차별) */
   entries: StatEntry[]
   /** 요일별 기록 (공성전) — 키: '월'|'화'|'수'|'목'|'금'|'토'|'일' */

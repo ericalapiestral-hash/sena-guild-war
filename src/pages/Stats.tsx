@@ -4,6 +4,7 @@ import { createPortal, flushSync } from 'react-dom'
 import html2canvas from 'html2canvas'
 import { Modal } from '../components/Modal'
 import { StatRoundBrowser } from '../components/StatRoundBrowser'
+import { StatPeriodPicker } from '../components/StatPeriodPicker'
 import type { CutlineGuide, StatEntry, StatRound, UserData } from '../types'
 import {
   activeMembers, excludedMembers, hiddenNames, newId, rosterNames, todayLocal, update, useGuildName, useUserData,
@@ -13,8 +14,9 @@ import { Markdown } from '../components/Markdown'
 import { DESTROYER_GUIDES } from '../data/destroyerGuide'
 import {
   Diff, RankMove, WEEKDAYS, byRank, destroyerRanker, effOf, fmt, midCompare, midUnit, perHit, tierShort, todayWeekday,
-  roundDate, weekRankMap, weekTotals,
+  periodEnd, roundDate, roundPeriod, siegeWeekLabel, weekRankMap, weekTotals,
 } from '../lib/stat'
+import { Icon } from '../components/Icon'
 import { recordSummary, type RecordKind } from '../lib/records'
 import { ScoreImport } from '../components/ScoreImport'
 
@@ -132,7 +134,7 @@ export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
    */
   const [weekView, setWeekView] = useState(!!initialWeek && cfg.byDay)
   const current = rounds.find((r) => r.id === selId) ?? rounds[rounds.length - 1] ?? null
-  const currentDate = roundDate(current?.date)
+  const currentPeriod = current ? roundPeriod(current) : undefined
   /**
    * 파괴신 출력 기준 — **고른 시즌에만** 붙는다.
    * ★ 시즌을 가리지 않고 기억했더니, 끝난 시즌에서 '최종 점수 등수' 를 고른 뒤 진행 중인
@@ -179,16 +181,21 @@ export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
     patchRounds((rs) => { const r = rs.find((x) => x.id === roundId); if (r) fn(r) })
   }
 
-  function saveRound(label: string, date?: string) {
+  function saveRound(label: string, date?: string, endDate?: string) {
+    const end = cfg.byDay ? periodEnd(date, endDate) : undefined
     if (roundEditor === 'new') {
       const id = newId(kind)
-      patchRounds((rs) => rs.push({ id, label, date, entries: [], ...(cfg.byDay ? { days: {} } : {}) }))
+      patchRounds((rs) => rs.push({ id, label, date, entries: [], ...(cfg.byDay ? { days: {}, endDate: end } : {}) }))
       setSelId(id)
     } else if (roundEditor) {
       patchRound(roundEditor.id, (r) => {
         r.label = label
         if (date) r.date = date
         else delete r.date
+        if (cfg.byDay) {
+          if (end) r.endDate = end
+          else delete r.endDate
+        }
       })
     }
     setRoundEditor(null)
@@ -367,7 +374,7 @@ export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
             <section className="stats-record" aria-label={current.label}>
               <div className="film-card record-cover">
                 <div className="record-cover-title">
-                  {currentDate && <span>{currentDate}</span>}
+                  {currentPeriod && <span>{currentPeriod}</span>}
                   <h2>{current.label}</h2>
                 </div>
                 <div className="record-cover-total">
@@ -479,6 +486,7 @@ export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
           {admin && roundEditor && (
             <StatRoundForm
               roundName={cfg.roundName}
+              byDay={cfg.byDay}
               round={roundEditor === 'new' ? undefined : roundEditor}
               onClose={() => setRoundEditor(null)}
               onSave={saveRound}
@@ -514,39 +522,76 @@ export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
   )
 }
 
-function StatRoundForm({ roundName, round, onClose, onSave }: {
+function StatRoundForm({ roundName, byDay, round, onClose, onSave }: {
   roundName: string
+  byDay: boolean
   round?: StatRound
   onClose: () => void
-  onSave: (label: string, date?: string) => void
+  onSave: (label: string, date?: string, endDate?: string) => void
 }) {
-  const [label, setLabel] = useState(round?.label ?? '')
-  const [date, setDate] = useState(round ? roundDate(round.date) ?? '' : todayLocal())
+  const [date, setDate] = useState(round ? roundDate(round.date) ?? '' : byDay ? '' : todayLocal())
+  const [endDate, setEndDate] = useState(() => periodEnd(roundDate(round?.date), round?.endDate))
+  const [calendar, setCalendar] = useState(false)
+  // 새 기록과 자동으로 붙인 이름은 시작일을 따른다. 기존 이름은 날짜를 바꿔도 보존한다.
+  const [manualLabel, setManualLabel] = useState(() =>
+    byDay && (!round || round.label === siegeWeekLabel(round.date)) ? undefined : round?.label ?? '',
+  )
+  const automatic = byDay ? siegeWeekLabel(date) : undefined
+  const label = manualLabel ?? automatic ?? ''
+  const period = roundPeriod({ date, endDate })
 
   return (
     <Modal title={round ? `${roundName} 이름·날짜 변경` : `새 ${roundName}`} onClose={onClose}>
       <form className="round-form" onSubmit={(event) => {
         event.preventDefault()
-        if (label.trim()) onSave(label.trim(), roundDate(date))
+        if (label.trim()) onSave(label.trim(), roundDate(date), endDate)
       }}>
+        {byDay && (
+          <div className="round-date-field">
+            <span id="round-period-label">기록 기간</span>
+            <div className="round-period-row">
+              <button type="button" className="round-period-trigger" aria-haspopup="dialog"
+                aria-labelledby="round-period-label round-period-value" onClick={() => setCalendar(true)}>
+                <Icon name="calendar" />
+                <span id="round-period-value">{period ?? '시작일과 종료일 선택'}</span>
+              </button>
+              {period && <button type="button" className="small ghost"
+                onClick={() => {
+                  if (round && manualLabel === undefined) setManualLabel(label)
+                  setDate('')
+                  setEndDate(undefined)
+                }}>날짜 지우기</button>}
+            </div>
+            <small className="muted">시작일이 속한 연도·월에 보관돼요.</small>
+          </div>
+        )}
         <label>
           {roundName} 이름
-          <input required autoFocus value={label} onChange={(event) => setLabel(event.target.value)}
-            placeholder={roundName === '주차' ? '예: 7월 2주' : '예: 시즌 12'} />
+          <input required autoFocus={!byDay} value={label} onChange={(event) => setManualLabel(event.target.value)}
+            placeholder={byDay ? '예: 7월 2주' : '예: 시즌 12'} />
         </label>
-        <div className="round-date-field">
-          <label>
-            기록 시작일
-            <input type="date" min="0001-01-01" max="9999-12-31" aria-describedby="round-folder-date"
-              value={date} onChange={(event) => setDate(event.target.value)} />
-          </label>
-          <small className="muted" id="round-folder-date">이 날짜의 연도와 월에 표시돼요.</small>
-        </div>
+        {byDay && automatic && manualLabel !== undefined && label !== automatic && (
+          <button type="button" className="small ghost round-auto-label" onClick={() => setManualLabel(undefined)}>
+            날짜로 이름 채우기 · {automatic}
+          </button>
+        )}
+        {!byDay && (
+          <div className="round-date-field">
+            <label>
+              기록 시작일
+              <input type="date" min="0001-01-01" max="9999-12-31" aria-describedby="round-folder-date"
+                value={date} onChange={(event) => setDate(event.target.value)} />
+            </label>
+            <small className="muted" id="round-folder-date">이 날짜의 연도와 월에 표시돼요.</small>
+          </div>
+        )}
         <div className="row round-form-actions">
           <button type="button" onClick={onClose}>취소</button>
           <button type="submit" className="primary" disabled={!label.trim()}>저장</button>
         </div>
       </form>
+      {calendar && <StatPeriodPicker startDate={roundDate(date)} endDate={endDate} onClose={() => setCalendar(false)}
+        onApply={(start, end) => { setDate(start); setEndDate(end); setCalendar(false) }} />}
     </Modal>
   )
 }
