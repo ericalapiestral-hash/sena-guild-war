@@ -12,17 +12,18 @@ import { isAdmin } from '../auth'
 import { Markdown } from '../components/Markdown'
 import { DESTROYER_GUIDES } from '../data/destroyerGuide'
 import {
-  Diff, RankMove, WEEKDAYS, byRank, destroyerRanker, fmt, midCompare, midUnit, perHit, tierShort, todayWeekday,
+  Diff, RankMove, WEEKDAYS, byRank, destroyerRanker, effOf, fmt, midCompare, midUnit, perHit, tierShort, todayWeekday,
   roundDate, weekRankMap, weekTotals,
 } from '../lib/stat'
+import { recordSummary, type RecordKind } from '../lib/records'
 import { ScoreImport } from '../components/ScoreImport'
 
-type Kind = 'siege' | 'destroyer'
+type Kind = RecordKind
 
 const CFG: Record<
   Kind,
   {
-    title: string; desc: string; metric: string; field: 'siegeRounds' | 'destroyerRounds'
+    title: string; metric: string; field: 'siegeRounds' | 'destroyerRounds'
     byDay: boolean; roundName: string; showJoined: boolean; hasCutline: boolean; deltaLabel: string
     /** 중간집계 열 사용 (파괴신) */
     showMid: boolean
@@ -33,8 +34,7 @@ const CFG: Record<
   }
 > = {
   siege: {
-    title: '공성전 통계',
-    desc: '주차와 요일을 고르면 지난주 같은 요일의 점수와 비교할 수 있어요. 점수는 [점수 입력·수정]에서 직접 입력하거나 [캡처에서 읽기]로 불러온 뒤 [저장]하세요.',
+    title: '공성전 집계표',
     metric: '점수',
     field: 'siegeRounds',
     byDay: true,
@@ -47,8 +47,7 @@ const CFG: Record<
     finalLabel: '이번 주',
   },
   destroyer: {
-    title: '파괴신 통계',
-    desc: '중간집계는 총 딜량을 친 횟수로 나눈 1회 점수예요. [딜량 입력·수정]에서 직접 입력하거나 [캡처에서 읽기]로 중간집계와 최종 집계 중 채울 칸을 고른 뒤 [저장]하세요.',
+    title: '파괴신 집계표',
     metric: '딜량',
     field: 'destroyerRounds',
     byDay: false,
@@ -95,7 +94,12 @@ function autoBasis(entries: StatEntry[]): DestroyerBasis {
 }
 
 
-export function StatsPage({ kind }: { kind: Kind }) {
+export function StatsPage({ kind, roundId, initialWeek, initialDay }: {
+  kind: Kind
+  roundId?: string | null
+  initialWeek?: boolean
+  initialDay?: string | null
+}) {
   const data = useUserData()
   const cfg = CFG[kind]
   const rounds = data[cfg.field]
@@ -112,9 +116,9 @@ export function StatsPage({ kind }: { kind: Kind }) {
   const guides = kind === 'destroyer' ? DESTROYER_GUIDES : null
   const [view, setView] = useState<'stats' | 'guide'>('stats')
 
-  const [selId, setSelId] = useState<string | null>(null)
+  const [selId, setSelId] = useState<string | null>(roundId ?? null)
   const [roundEditor, setRoundEditor] = useState<StatRound | 'new' | null>(null)
-  const [day, setDay] = useState<string>(todayWeekday())
+  const [day, setDay] = useState(() => initialDay && WEEKDAYS.includes(initialDay) ? initialDay : todayWeekday())
   const [outputActions, setOutputActions] = useState<HTMLDivElement | null>(null)
   /**
    * 주간 합계를 보고 있나.
@@ -126,7 +130,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
    *   따로 두면 key 가 안 바뀌어 입력이 살아 있다. `days['주간']` 같은 이상한
    *   키가 생길 여지도 없어진다.
    */
-  const [weekView, setWeekView] = useState(false)
+  const [weekView, setWeekView] = useState(!!initialWeek && cfg.byDay)
   const current = rounds.find((r) => r.id === selId) ?? rounds[rounds.length - 1] ?? null
   const currentDate = roundDate(current?.date)
   /**
@@ -300,9 +304,25 @@ export function StatsPage({ kind }: { kind: Kind }) {
     })
   }
 
+  const savedScores = cfg.byDay && weekView && current
+    ? recordSummary(kind, current, roster, hidden).rows
+    : stored.flatMap((entry) => {
+      const total = effOf(entry, cfg.showMid)
+      return typeof total === 'number' && !hidden.has(entry.name) ? [{ name: entry.name, total }] : []
+    })
+  const rosterSet = new Set(roster)
+  const participation = new Set(savedScores.filter((entry) => rosterSet.has(entry.name)).map((entry) => entry.name)).size
+  const participationRate = roster.length && savedScores.length ? Math.round(participation * 100 / roster.length) : null
+
   return (
-    <div>
-      <h1>{cfg.title}</h1>
+    <div className="stats-page">
+      <header className="page-head records-heading">
+        <h1>{cfg.title}</h1>
+        <nav className="ocean-tabs" aria-label="집계표 종류">
+          <a href="#/siege" aria-current={kind === 'siege' ? 'page' : undefined}>공성전</a>
+          <a href="#/destroyer" aria-current={kind === 'destroyer' ? 'page' : undefined}>파괴신</a>
+        </nav>
+      </header>
 
       {/* 파괴신: 통계/공략 전환 탭 */}
       {guides && (
@@ -332,158 +352,163 @@ export function StatsPage({ kind }: { kind: Kind }) {
       )}
 
       {(!guides || view === 'stats') && (
-        <>
-      <p className="page-desc stats-desc">{cfg.desc}</p>
+        <div className={current ? 'stats-layout' : undefined}>
 
-      <div className="round-archive">
-        <div className="row between round-archive-head">
-          <strong>기록 찾기</strong>
-          {admin ? (
-            <button className="small primary" onClick={() => setRoundEditor('new')}>+ 새 {cfg.roundName}</button>
+          {current && (
+            <StatRoundBrowser rounds={rounds} current={current} roundName={cfg.roundName} onSelect={setSelId}
+              onAdd={admin ? () => setRoundEditor('new') : undefined} />
+          )}
+          {!current ? (
+            <div className="card row between">
+              <span className="muted">기록된 {cfg.roundName}가 없어요.</span>
+              {admin && <button className="small primary" onClick={() => setRoundEditor('new')}>+ 새 {cfg.roundName}</button>}
+            </div>
           ) : (
-            <span className="muted">🔒 입력·수정은 운영진만</span>
-          )}
-        </div>
-        {current && <StatRoundBrowser rounds={rounds} current={current} roundName={cfg.roundName} onSelect={setSelId} />}
-      </div>
-
-      {!current ? (
-        <div className="card muted">기록된 {cfg.roundName}가 없어요.{admin ? ` [+ 새 ${cfg.roundName}]로 시작하세요.` : ''}</div>
-      ) : (
-        <div className="card">
-          <div className="row between">
-            <div>
-              <strong style={{ fontSize: '1.1rem' }}>{current.label}</strong>
-              {currentDate && <span className="muted" style={{ marginLeft: 8 }}>기록 시작 {currentDate}</span>}
-            </div>
-            <div className="row">
-              {/* 파괴신은 뽑기 전에 기준(1회·3회·최종 등수)을 고른다 */}
-              <button className="small" onClick={() => (cfg.byDay ? window.print() : setChoosing('print'))}>🖨 표 인쇄</button>
-              <div className="row" ref={setOutputActions}>
-                <button className="small" onClick={() => (cfg.byDay ? void saveImage() : setChoosing('image'))}>🖼 이미지 출력</button>
-              </div>
-              {admin && (
-                <div className="row">
-                  <button className="small" onClick={() => setRoundEditor(current)}>이름·날짜 변경</button>
-                  <button className="small danger" onClick={() => deleteRound(current)}>{cfg.roundName}삭제</button>
+            <section className="stats-record" aria-label={current.label}>
+              <div className="film-card record-cover">
+                <div className="record-cover-title">
+                  {currentDate && <span>{currentDate}</span>}
+                  <h2>{current.label}</h2>
                 </div>
-              )}
-            </div>
-          </div>
+                <div className="record-cover-total">
+                  <span>{cfg.byDay ? weekView ? '주간 합계' : day + '요일 합계' : '딜량 합계'}</span>
+                  <strong>{savedScores.length ? fmt(savedScores.reduce((sum, row) => sum + row.total, 0)) : '—'}</strong>
+                </div>
+                <div className="film-metric">
+                  <span>{roster.length ? `${participation} / ${roster.length}명 기록` : '길드원 기록'}</span>
+                  <strong>{participationRate ?? '—'}{participationRate !== null && <sup>%</sup>}</strong>
+                </div>
+              </div>
+              <div className="card record-table-card">
+                <div className="row record-actions">
+                    {/* 파괴신은 뽑기 전에 기준(1회·3회·최종 등수)을 고른다 */}
+                    <div className="row record-output" ref={setOutputActions}>
+                      <button className="small" onClick={() => (cfg.byDay ? window.print() : setChoosing('print'))}>표 인쇄</button>
+                      <button className="small" onClick={() => (cfg.byDay ? void saveImage() : setChoosing('image'))}>이미지 출력</button>
+                    </div>
+                    {admin && (
+                      <div className="row record-management">
+                        <button className="small" onClick={() => setRoundEditor(current)}>이름·날짜 변경</button>
+                        <button className="small danger" onClick={() => deleteRound(current)}>{cfg.roundName}삭제</button>
+                      </div>
+                    )}
+                </div>
 
-          {cfg.byDay && (
-            <div className="row" style={{ marginTop: 12, gap: 6 }}>
-              {WEEKDAYS.map((d) => {
-                const cnt = (current.days?.[d] ?? []).filter((e) => typeof e.value === 'number').length
-                return (
-                  <button
-                    key={d}
-                    className={`small ${!weekView && day === d ? 'primary' : ''}`}
-                    onClick={() => { setDay(d); setWeekView(false) }}
-                  >
-                    {d}{cnt ? ` (${cnt})` : ''}
-                  </button>
-                )
-              })}
-              {/* 요일과 같은 줄에 둔다 — '어느 요일을 볼까'와 '한 주 전체를 볼까'는
-                  같은 층위의 선택이다. 고르는 요일(day)은 그대로 두고 깃발만 세운다. */}
-              <button
-                className={`small ${weekView ? 'primary' : ''}`}
-                style={{ marginLeft: 6 }}
-                onClick={() => setWeekView(true)}
-              >
-                Σ 주간 합계
-              </button>
-            </div>
+                {cfg.byDay && (
+                  <div className="row" role="group" aria-label="공성전 요일" style={{ marginTop: 12, gap: 6 }}>
+                    {WEEKDAYS.map((d) => {
+                      const cnt = (current.days?.[d] ?? []).filter((e) => typeof e.value === 'number').length
+                      return (
+                        <button
+                          key={d}
+                          aria-pressed={!weekView && day === d}
+                          className={`small ${!weekView && day === d ? 'primary' : ''}`}
+                          onClick={() => { setDay(d); setWeekView(false) }}
+                        >
+                          {d}{cnt ? ` (${cnt})` : ''}
+                        </button>
+                      )
+                    })}
+                    {/* 요일과 같은 줄에 둔다 — '어느 요일을 볼까'와 '한 주 전체를 볼까'는
+                        같은 층위의 선택이다. 고르는 요일(day)은 그대로 두고 깃발만 세운다. */}
+                    <button
+                      className={`small ${weekView ? 'primary' : ''}`}
+                      aria-pressed={weekView}
+                      onClick={() => setWeekView(true)}
+                    >
+                      Σ 주간 합계
+                    </button>
+                  </div>
+                )}
+
+                {cfg.byDay && weekView && (
+                  <WeekTotals
+                    round={current}
+                    prevRound={prevRound}
+                    roster={roster}
+                    metric={cfg.metric}
+                    prevLabel={prevRound?.label}
+                    hidden={hidden}
+                  />
+                )}
+                {/* ★ 주간 합계일 때 EntryTable 을 **떼지 않고 감춘다.** 떼면 그 안의
+                    editing·draft 가 통째로 사라져서, 점수를 치던 중에 주간 합계를 한 번
+                    눌러 보면 경고도 없이 전부 날아갔다(주간 표는 저장본만 보므로 방금 친
+                    값이 거기 보이지도 않는다 — 날린 대가로 얻는 것도 없었다).
+                    key 에 day 만 들어가므로 이 전환에서는 재마운트도 일어나지 않는다. */}
+                <div style={cfg.byDay && weekView ? { display: 'none' } : undefined}>
+                  <EntryTable
+                    key={(current.id) + (cfg.byDay ? day : '')}
+                    roster={roster}
+                    knownExtra={knownExtra}
+                    stored={stored}
+                    metric={cfg.metric}
+                    admin={admin}
+                    showJoined={cfg.showJoined}
+                    hasCutline={cfg.hasCutline}
+                    cutline={curCutline}
+                    guide={data.cutlineGuide}
+                    dayKey={cfg.byDay ? day : undefined}
+                    dayCutline={cfg.byDay ? current.dayCutlines?.[day] : undefined}
+                    tierOf={cfg.byDay ? undefined : tierOf}
+                    tierList={cfg.byDay ? undefined : tierList}
+                    tierCutlines={tierCutlines}
+                    heading={cfg.byDay ? `${day}요일 기록` : undefined}
+                    prevValues={prevValues}
+                    prevEntries={prevEntries}
+                    deltaLabel={cfg.deltaLabel}
+                    showMid={cfg.showMid}
+                    prevLabel={cfg.prevLabel}
+                    finalLabel={cfg.finalLabel}
+                    prevRoundLabel={prevRound?.label}
+                    prevRanks={prevRanks}
+                    misses={misses}
+                    outputActions={weekView ? null : outputActions}
+                    onSaveAll={saveAll}
+                  />
+                </div>
+              </div>
+            </section>
           )}
 
-          {cfg.byDay && weekView && (
-            <WeekTotals
-              round={current}
-              prevRound={prevRound}
-              roster={roster}
-              metric={cfg.metric}
-              prevLabel={prevRound?.label}
-              hidden={hidden}
+          {current && createPortal(
+            <PrintContent kind={kind} cfg={cfg} current={current} prevRound={prevRound} roster={roster} day={day} tierOf={cfg.byDay ? undefined : tierOf} guide={data.cutlineGuide} misses={misses} weekView={cfg.byDay && weekView} hidden={hidden} basis={basis} />,
+            document.body,
+          )}
+
+          {admin && roundEditor && (
+            <StatRoundForm
+              roundName={cfg.roundName}
+              round={roundEditor === 'new' ? undefined : roundEditor}
+              onClose={() => setRoundEditor(null)}
+              onSave={saveRound}
             />
           )}
-          {/* ★ 주간 합계일 때 EntryTable 을 **떼지 않고 감춘다.** 떼면 그 안의
-              editing·draft 가 통째로 사라져서, 점수를 치던 중에 주간 합계를 한 번
-              눌러 보면 경고도 없이 전부 날아갔다(주간 표는 저장본만 보므로 방금 친
-              값이 거기 보이지도 않는다 — 날린 대가로 얻는 것도 없었다).
-              key 에 day 만 들어가므로 이 전환에서는 재마운트도 일어나지 않는다. */}
-          <div style={cfg.byDay && weekView ? { display: 'none' } : undefined}>
-          <EntryTable
-            key={(current.id) + (cfg.byDay ? day : '')}
-            roster={roster}
-            knownExtra={knownExtra}
-            stored={stored}
-            metric={cfg.metric}
-            admin={admin}
-            showJoined={cfg.showJoined}
-            hasCutline={cfg.hasCutline}
-            cutline={curCutline}
-            guide={data.cutlineGuide}
-            dayKey={cfg.byDay ? day : undefined}
-            dayCutline={cfg.byDay ? current.dayCutlines?.[day] : undefined}
-            tierOf={cfg.byDay ? undefined : tierOf}
-            tierList={cfg.byDay ? undefined : tierList}
-            tierCutlines={tierCutlines}
-            heading={cfg.byDay ? `${day}요일 기록` : undefined}
-            prevValues={prevValues}
-            prevEntries={prevEntries}
-            deltaLabel={cfg.deltaLabel}
-            showMid={cfg.showMid}
-            prevLabel={cfg.prevLabel}
-            finalLabel={cfg.finalLabel}
-            prevRoundLabel={prevRound?.label}
-            prevRanks={prevRanks}
-            misses={misses}
-            outputActions={weekView ? null : outputActions}
-            onSaveAll={saveAll}
-          />
-          </div>
+
+          {choosing && current && (
+            <Modal
+              title={choosing === 'print' ? '어떤 기준으로 인쇄할까요?' : '어떤 기준으로 이미지를 만들까요?'}
+              desc={`${current.label} · 화면 표는 그대로 두고 뽑는 표만 바뀌어요`}
+              onClose={() => setChoosing(null)}
+            >
+              <div className="basis-list">
+                {BASIS_ORDER.map((b) => {
+                  const why = basisBlocked(b, printable)
+                  // 일부만 들어가 있으면 몇 명인지 같이 — 나머지는 순위 없이(-) 찍힌다는 걸 고르기 전에 알게
+                  const has = printable.filter((e) =>
+                    b === 'perHit' ? perHit(e) !== undefined : b === 'total' ? typeof e.mid === 'number' : typeof e.value === 'number').length
+                  const partial = !why && has < printable.length ? ` · ${has}/${printable.length}명만 있음` : ''
+                  return (
+                    <button key={b} className={`basis-opt${basis === b ? ' on' : ''}`} disabled={!!why} onClick={() => chooseBasis(b)}>
+                      <b>{BASIS[b].label}</b>
+                      <span className="muted">{why ?? BASIS[b].desc + partial}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </Modal>
+          )}
         </div>
-      )}
-
-      {current && createPortal(
-        <PrintContent kind={kind} cfg={cfg} current={current} prevRound={prevRound} roster={roster} day={day} tierOf={cfg.byDay ? undefined : tierOf} guide={data.cutlineGuide} misses={misses} weekView={cfg.byDay && weekView} hidden={hidden} basis={basis} />,
-        document.body,
-      )}
-
-      {admin && roundEditor && (
-        <StatRoundForm
-          roundName={cfg.roundName}
-          round={roundEditor === 'new' ? undefined : roundEditor}
-          onClose={() => setRoundEditor(null)}
-          onSave={saveRound}
-        />
-      )}
-
-      {choosing && current && (
-        <Modal
-          title={choosing === 'print' ? '어떤 기준으로 인쇄할까요?' : '어떤 기준으로 이미지를 만들까요?'}
-          desc={`${current.label} · 화면 표는 그대로 두고 뽑는 표만 바뀌어요`}
-          onClose={() => setChoosing(null)}
-        >
-          <div className="basis-list">
-            {BASIS_ORDER.map((b) => {
-              const why = basisBlocked(b, printable)
-              // 일부만 들어가 있으면 몇 명인지 같이 — 나머지는 순위 없이(-) 찍힌다는 걸 고르기 전에 알게
-              const has = printable.filter((e) =>
-                b === 'perHit' ? perHit(e) !== undefined : b === 'total' ? typeof e.mid === 'number' : typeof e.value === 'number').length
-              const partial = !why && has < printable.length ? ` · ${has}/${printable.length}명만 있음` : ''
-              return (
-                <button key={b} className={`basis-opt${basis === b ? ' on' : ''}`} disabled={!!why} onClick={() => chooseBasis(b)}>
-                  <b>{BASIS[b].label}</b>
-                  <span className="muted">{why ?? BASIS[b].desc + partial}</span>
-                </button>
-              )
-            })}
-          </div>
-        </Modal>
-      )}
-        </>
       )}
     </div>
   )
@@ -596,7 +621,7 @@ function WeekTotals({
         <div className="stat-tile"><div className="num" style={{ fontSize: '1.15rem' }}>{top ? top.name : '-'}</div><div className="label">주간 1위 ({fmt(top?.total)})</div></div>
       </div>
 
-      <div className="table-wrap" style={{ marginTop: 8 }}>
+      <div className="table-wrap stat-scroll" tabIndex={0} role="region" aria-label="순위와 점수" style={{ marginTop: 8 }}>
         <table className="stat-table">
           <thead>
             <tr>
@@ -1325,16 +1350,16 @@ function EntryTable({
 
   return (
     <div style={{ marginTop: 14 }}>
-      {admin && editing && outputActions && createPortal(
+      {admin && outputActions && createPortal(editing ? (
         <>
           <button className="small primary" onClick={save}>💾 저장</button>
           <button className="small" onClick={cancel}>취소</button>
-        </>,
-        outputActions,
-      )}
+        </>
+      ) : (
+        <button className="primary small" onClick={startEdit}>✏️ {metric} 입력·수정</button>
+      ), outputActions)}
       <div className="row between" style={{ marginBottom: 8 }}>
         {heading ? <div className="cc-sec">{heading}</div> : <span />}
-        {admin && !editing && <button className="primary small" onClick={startEdit}>✏️ {metric} 입력·수정</button>}
         {admin && editing && (
           <span className="row" style={{ gap: 8 }}>
             <button className="small" onClick={() => setImporting(true)}>📷 캡처에서 읽기</button>
@@ -1413,7 +1438,7 @@ function EntryTable({
         <div className="stat-tile"><div className="num" style={{ fontSize: '1.15rem' }}>{top ? top.name : '-'}</div><div className="label">{ranker?.mode === 'perHit' ? '1회 점수' : metric} 1위 ({fmt(top ? rankKey(top) : undefined)})</div></div>
       </div>
 
-      <div className="table-wrap" style={{ marginTop: 8 }}>
+      <div className="table-wrap stat-scroll" tabIndex={0} role="region" aria-label="순위와 점수" style={{ marginTop: 8 }}>
         <table className="stat-table">
           <thead>
             <tr>

@@ -80,7 +80,7 @@ export function SettingsPage() {
       <div className="card">
         <strong>길드 이름</strong>
         <p className="muted">
-          왼쪽 위 로고, 홈 제목, 화면 아래 문구, 통계 인쇄표, 브라우저 탭에 함께 나옵니다.
+          상단 로고, 통계 인쇄표, 브라우저 탭에 표시됩니다.
           비워두면 기본값(<b>{DEFAULT_GUILD_NAME}</b>)으로 돌아가요.
         </p>
         <div className="row">

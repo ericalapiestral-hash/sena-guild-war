@@ -1,100 +1,102 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import type { CutlineGuide, Member, StatEntry, StatRound } from '../types'
 import {
   counterHeroNames, getAllCounters, getAllHeroes, hiddenNames, rosterNames, useGuildName, useUserData,
 } from '../store'
 import { navigate } from '../router'
+import { Icon } from '../components/Icon'
+import { HeroPortrait } from '../components/HeroPortrait'
+import { RECORD_LABELS, recordRoute } from '../lib/records'
 import { DeckNames } from '../components/HeroSelect'
 import {
   Delta, WEEKDAYS, byRank, cutlineFor, destroyerRanker, effOf, fmt, lastFilled, latestDayWithData, midCompare,
-  midShown, perHit, tierMap, tierShort, weekTotals,
+  midShown, perHit, roundDate, tierMap, tierShort, weekTotals,
 } from '../lib/stat'
 
-const LINKS: Array<{ route: string; label: string; desc: string }> = [
-  { route: 'counters', label: '카운터덱', desc: '상대 방덱을 뚫는 조합 찾기' },
-  { route: 'heroes', label: '영웅 · 덱', desc: '3인 덱 짜고 저장하기' },
-]
+const HOME_TABS = ['siege', 'destroyer', 'counters'] as const
 
-export function HomePage() {
-  const userData = useUserData()
+export function HomePage({ staff }: { staff: boolean }) {
+  const data = useUserData()
+  const guildName = useGuildName()
   const heroes = getAllHeroes()
   const heroMap = useMemo(() => new Map(heroes.map((h) => [h.id, h])), [heroes])
   const counters = getAllCounters()
-  const recent = [...counters].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 3)
-
-  const stats: Array<{ n: number; label: string; route: string }> = [
-    { n: counters.length, label: '방어덱 공략', route: 'counters' },
-    { n: heroes.length, label: '영웅', route: 'heroes' },
-    { n: userData.siegeRounds.length, label: '공성전 주차', route: 'siege' },
-    { n: userData.destroyerRounds.length, label: '파괴신 시즌', route: 'destroyer' },
-  ]
+  const recent = [...counters].sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')).slice(0, 4)
+  const [tab, setTab] = useState<(typeof HOME_TABS)[number]>('siege')
+  const slide = staff ? tab : 'counters'
+  const round = slide === 'counters' ? undefined : lastFilled(
+    slide === 'siege' ? data.siegeRounds : data.destroyerRounds, slide === 'siege',
+  ).round
+  const date = roundDate(round?.date)
+  const roster = new Set(rosterNames(data.members))
+  const scored = slide === 'siege' ? Object.values(round?.days ?? {}).flat() : round?.entries ?? []
+  const participants = new Set(scored.filter((entry) =>
+    roster.has(entry.name) && (typeof entry.value === 'number' || typeof entry.mid === 'number'),
+  ).map((entry) => entry.name)).size
+  const rate = roster.size && round ? Math.round(participants / roster.size * 100) : null
+  const route = slide === 'counters' ? 'counters' : recordRoute(slide, round)
+  const metric = slide === 'counters' ? counters.length : rate
 
   return (
-    <div>
-      <header className="hero-head">
-        <div className="sec-label">세븐나이츠 리버스</div>
-        <h1>{useGuildName()}</h1>
-        <p>길드전 카운터덱부터 공성전·파괴신 기록까지, 길드에 필요한 걸 한곳에.</p>
+    <div className="guild-home">
+      <header className="film-card home-feature">
+        <div className="film-heading">
+          <span>{round ? [round.label, date].filter(Boolean).join(' · ') : '세븐나이츠 리버스'}</span>
+          <h1>{slide === 'counters' ? staff ? '카운터덱' : guildName : RECORD_LABELS[slide]}</h1>
+          <a className="ocean-link" href={`#/${route}`}>
+            {slide === 'counters' ? '카운터덱 찾기' : slide === 'siege' && round ? '주간 집계표' : '집계표 열기'}
+            <Icon name="arrow" />
+          </a>
+        </div>
+        <div className="film-metric">
+          <span>{slide === 'counters' ? '등록된 방어덱' : '길드원 참여율'}</span>
+          <strong>{metric ?? '—'}{metric !== null && <sup>{slide === 'counters' ? '개' : '%'}</sup>}</strong>
+          {rate !== null && slide !== 'counters' && <span>{participants} / {roster.size}명 참여</span>}
+        </div>
       </header>
 
-      <div className="kpi-row stagger">
-        {stats.map((s) => (
-          <button className="kpi" key={s.route} onClick={() => navigate(s.route)}>
-            <span className="kpi-n">{s.n}</span>
-            <span className="kpi-l">{s.label}</span>
-          </button>
-        ))}
-      </div>
-
-      {/* 공성전·파괴신은 운영진만 입력하므로, 길드원에겐 최근 기록을 표로 바로 보여준다 */}
-      <div className="stat-preview-row">
-        <SiegePreview rounds={userData.siegeRounds} members={userData.members} guide={userData.cutlineGuide} />
-        <SiegeWeekPreview rounds={userData.siegeRounds} members={userData.members} />
-        <DestroyerPreview rounds={userData.destroyerRounds} members={userData.members} guide={userData.cutlineGuide} />
-      </div>
-
-      <section className="panel">
-        <div className="panel-head">
-          <div className="sec-label">최근 등록된 카운터</div>
-          <button className="small ghost" onClick={() => navigate('counters')}>전체 보기 →</button>
+      {staff && (
+        <div className="brief-switch" role="group" aria-label="주간 브리핑">
+          {HOME_TABS.map((key) => (
+            <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
+              <span aria-hidden />{key === 'counters' ? '카운터덱' : RECORD_LABELS[key]}
+            </button>
+          ))}
         </div>
-        {recent.length === 0 && <p className="muted">아직 등록된 공략이 없어요.</p>}
-        <div className="recent-list stagger">
-          {recent.map((c) => (
-            <button key={c.id} className="recent" onClick={() => navigate('counters')}>
-              <span className="recent-line">
-                <em className="sec-label">방덱</em>
-                <DeckNames names={c.defense} heroMap={heroMap} />
+      )}
+
+      <div className="home-columns">
+        <div className="home-overview">
+          {staff && slide === 'siege' && <SiegeWeekPreview rounds={data.siegeRounds} members={data.members} />}
+          {staff && slide === 'destroyer' && <DestroyerPreview rounds={data.destroyerRounds} members={data.members} guide={data.cutlineGuide} />}
+          {slide === 'counters' && (
+            <section className="home-shortcuts">
+              <h2>길드전 바로 가기</h2>
+              <a href="#/warattack">길드전 공격<Icon name="arrow" /></a>
+              <a href="#/wardefense">길드전 방어<Icon name="arrow" /></a>
+              <a href="#/heroes">영웅 · 덱<Icon name="arrow" /></a>
+            </section>
+          )}
+        </div>
+        <section className="home-recent">
+          <div className="panel-head">
+            <h2>최근 카운터덱</h2>
+            <a href="#/counters">전체 보기 <Icon name="chevron" /></a>
+          </div>
+          {recent.length === 0 && <p className="muted">아직 등록된 공략이 없어요.</p>}
+          {recent.map((entry) => (
+            <a key={entry.id} className="recent-deck" href={`#/counters/deck?deck=${encodeURIComponent(entry.id)}`}>
+              <span className="recent-portraits" aria-hidden>
+                {entry.defense.map((name, i) => <HeroPortrait key={i} hero={heroMap.get(name)} name={name} plain size={32} />)}
               </span>
-              {c.counters[0] && (
-                <span className="recent-line">
-                  <em className="sec-label">카운터</em>
-                  <DeckNames names={counterHeroNames(c.counters[0])} heroMap={heroMap} />
-                  {c.counters.length > 1 && <em className="muted">외 {c.counters.length - 1}개</em>}
-                </span>
-              )}
-            </button>
+              <span className="recent-deck-name"><DeckNames names={entry.defense} heroMap={heroMap} />
+                <small>{entry.defenseFormation ? entry.defenseFormation + ' · ' : ''}대응 조합 {entry.counters.length}개</small></span>
+              <Icon name="arrow" />
+            </a>
           ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-head">
-          <div className="sec-label">바로 가기</div>
-        </div>
-        <div className="quick-grid stagger">
-          {LINKS.map((l) => (
-            <button className="quick" key={l.route} onClick={() => navigate(l.route)}>
-              <strong>{l.label}</strong>
-              <span>{l.desc}</span>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <p className="foot-note">
-        덱·공략은 길드원 누구나, <b>공성전·파괴신 기록은 운영진</b>이 입력합니다. 저장한 내용은 길드 공유 저장소에 자동 반영돼요.
-      </p>
+        </section>
+      </div>
+      {staff && slide === 'siege' && <SiegePreview rounds={data.siegeRounds} members={data.members} guide={data.cutlineGuide} />}
     </div>
   )
 }
@@ -143,7 +145,7 @@ function PreviewTable({
     <section className="panel stat-preview">
       <div className="panel-head">
         <div>
-          <div className="sec-label">{title}</div>
+          <h2>{title}</h2>
           {subtitle && <div className="sp-sub">{subtitle}</div>}
         </div>
         <button className="small ghost" onClick={() => navigate(route)}>전체 보기 →</button>
@@ -220,8 +222,8 @@ function SiegePreview({ rounds, members, guide }: { rounds: StatRound[]; members
 
   return (
     <PreviewTable
-      route="siege"
-      title="공성전"
+      route={recordRoute('siege', round, 'day', day)}
+      title="공성전 요일별 기록"
       subtitle={round ? `${round.label}${day ? ` · ${day}요일` : ''}` : undefined}
       metric="점수"
       rows={rows}
@@ -269,8 +271,8 @@ function SiegeWeekPreview({
 
   return (
     <PreviewTable
-      route="siege"
-      title="공성전 주간 합계"
+      route={recordRoute('siege', round)}
+      title="공성전 주간 순위"
       subtitle={round ? `${round.label} · 월~일 합계` : undefined}
       metric="점수"
       rows={rows}
@@ -324,8 +326,8 @@ function DestroyerPreview({ rounds, members, guide }: { rounds: StatRound[]; mem
 
   return (
     <PreviewTable
-      route="destroyer"
-      title="파괴신"
+      route={recordRoute('destroyer', round)}
+      title="파괴신 순위"
       subtitle={round ? `${round.label}${midOnly ? ' · 중간집계 1회 점수' : ''}` : undefined}
       metric="딜량"
       rows={rows}

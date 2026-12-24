@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Icon } from '../components/Icon'
 import { PasswordInput } from '../components/PasswordInput'
 import { changePassword, login } from '../session'
 import { useGuildName } from '../store'
@@ -63,7 +64,7 @@ export function MemberLoginPage({ reason, onDone }: {
     <div className="login-wrap">
       <div className="login-card">
         <div className="login-brand">
-          <span aria-hidden>⚔️</span>
+          <Icon name="crest" />
           <strong>{guildName}</strong>
         </div>
 

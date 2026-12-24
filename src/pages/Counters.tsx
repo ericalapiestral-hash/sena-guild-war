@@ -20,7 +20,7 @@ import { useMediaQuery } from '../lib/useMediaQuery'
 const CONFIDENCES: CounterDeck['confidence'][] = ['검증됨', '커뮤니티', '추측']
 const FORMATIONS: Formation[] = ['공격진형', '밸런스진형', '보호진형', '기본진형']
 
-export function CountersPage() {
+export function CountersPage({ initialEntry }: { initialEntry?: string | null }) {
   useUserData() // 변경 구독
   const heroes = getAllHeroes()
   const heroMap = useMemo(() => new Map(heroes.map((h) => [h.id, h])), [heroes])
@@ -28,7 +28,7 @@ export function CountersPage() {
   const isDesktop = useMediaQuery('(min-width: 980px)')
 
   const [sel, setSel] = useState<string[]>([])
-  const [openId, setOpenId] = useState<string | null>(null)
+  const [openId, setOpenId] = useState<string | null>(initialEntry ?? null)
   const [editing, setEditing] = useState<CounterEntry | null>(null)
   const [editingIsNew, setEditingIsNew] = useState(false)
 

@@ -37,7 +37,8 @@ src/
   store.ts         전역 상태 + 저장소 (localStorage / 공유 KV)
   types.ts         공용 타입
   auth.ts          운영 메뉴 표시 판정 (비번 로그인 아님)
-  styles.css       전체 스타일 (68KB — 단일 파일)
+  styles.css       공용 컴포넌트와 인쇄 스타일
+  ocean.css        오션 블루·블랙 테마와 화면 배치
   pages/           Home Counters Heroes Members Settings Stats Cutlines MemberLogin
                    WarAttack WarDefense RaidPlan (Arena·Guide·SiegeGuide 는 메뉴에서 내림)
   components/      HeroSelect Modal ScoreImport Icon Markdown ErrorBoundary
@@ -133,7 +134,7 @@ tools/             보조 스크립트
   - **반지는 `ringsMin`/`ringsWant` 두 칸**이고 각각 `RingPick[]`(종류 + 성급)이다. 여러 개 고를 수 있다 — '권능이든 불사든 상관없다'를 적을 데가 필요했다. 성급은 같은 반지라도 값이 달라서(6부 vs 4부) 같이 적어야 뜻이 통한다.
   - `RINGS`는 **길드전에서 쓰는 8종만** 남겼다(권능·불사·부활·즉사·벞제·디버프·기합·철벽). 예전 목록의 상태이상·출혈&화상·토벌&공성은 뺐다. 공성전도 같은 편집기를 쓴다 — 거기서 다른 반지가 필요해지면 `LoadoutEditor` → `GearTabs` → `RingPicker` 로 목록을 내려보내는 인자부터 만들어야 한다(지금은 `RingPicker` 가 `RINGS` 를 직접 import 한다).
   - 옛 단일 선택 `LoadoutSlot.accessory`는 **읽기 전용으로 남겨 뒀다.** 편집기가 '옛 기록'으로 보여주고 지울 수만 있다 — 이관 코드 없이 예전 값이 조용히 사라지는 걸 막는 쪽을 골랐다.
-- **길드 이름(`UserData.guildName`)** — [데이터] 페이지에서 바꾼다. 로고·홈 제목·푸터·인쇄표·브라우저 탭이 같이 본다. 비면 `DEFAULT_GUILD_NAME`('피해증폭').
+- **길드 이름(`UserData.guildName`)** — [데이터] 페이지에서 바꾼다. 로고·길드원 홈·인쇄표·브라우저 탭이 같이 본다. 비면 `DEFAULT_GUILD_NAME`('피해증폭').
   - 기본값으로 되돌릴 때 **필드를 `delete` 하지 말고 빈 문자열을 남길 것.** 워커는 '안 보낸 칸' 을 직전 값 그대로 두므로(합치기), 지우면 옛 이름이 되살아난다.
   - 배열이 아니라서 `store.ts`의 `ARRAY_FIELDS` 루프를 안 탄다 — `normalize()`에서 따로 걸러야 한다(`cutlineGuide`와 같은 처지).
   - `index.html`의 `<title>`은 첫 페인트용 기본값으로 남겨 두고, 실제 제목은 `App.tsx`가 덮어쓴다.
@@ -174,7 +175,7 @@ tools/             보조 스크립트
     - 중간집계끼리 비교는 `midCompare` 하나로 한다 — 둘 다 횟수가 있으면 1회 점수끼리, 둘 다 없으면 총계끼리, **한쪽만 있으면 비교하지 않는다**(1회 점수에서 총계를 빼면 수백만 단위 거짓 하락이 나온다). 그래서 횟수를 읽기 시작한 첫 시즌은 전 시즌에 횟수를 채워 넣기 전까지 '—' 다.
     - 워커 `/api/destroyer` 도 같은 규칙으로 `midPerHit`·`seasonDiff`·`midDiff`(+`Pct`)를 준다(`perHitOf`·`midCompareOf` — 사이트 함수와 짝이라 한쪽을 고치면 다른 쪽도). 옛 필드(`deltaPrevPct`·`deltaMidPct`)는 호환용으로 옛 뜻 그대로 남겼다.
 - **결투장 · 가이드 · 공성전 공략 메뉴는 내렸다**(2026-09-08). 메뉴·라우트·홈 링크만 뺐고 **페이지 파일(`pages/Arena.tsx`·`Guide.tsx`·`SiegeGuide.tsx`)과 저장된 데이터(`arenaEntries`·`hiddenArenaIds`·`customGuides`·`siegeGuides`)는 그대로 둔다.** 되살리려면 `App.tsx` 의 `MENU`·임포트·렌더 분기 세 줄이면 된다.
-  - 하단 탭(`PRIMARY`)은 **반드시 4개**여야 한다 — `.bn-ind` 가 `(100% - 8px) / 5` 로 칸 너비를 계산해서, 개수가 바뀌면 표시자가 어긋난다. 결투장이 빠진 자리에는 길드전 방어를 올렸다.
+  - 모바일 하단 메뉴는 역할별 바로가기 4개와 더보기로 구성한다. 점수 추이와 월간 기록도 집계표와 같은 운영진 권한을 쓴다.
 - **원정대 배치는 통째로 지웠다**(2026-09-17). 결투장·가이드처럼 메뉴만 내린 게 아니라 페이지·타입(`RaidPlan`)·상수(`RAID_STAGES`·`RAID_SLOTS`)·저장 필드(`raidPlans`)를 전부 없앴다. 워커의 `ARRAY_FIELDS`·`MEMBER_WRITE_FIELDS`·`CARRY_OVER_FIELDS`에서도 뺐다.
   - `Members.tsx`의 닉네임 변경·길드원 삭제에 있던 `assigned` 처리도 같이 걷어냈다. **이름으로 길드원을 가리키는 필드를 새로 만들면 `renameMember`에 넣어야 한다는 규칙은 그대로다** — 지금은 공성전·파괴신 기록과 부계정 주인(`Member.owner`) 셋뿐이다.
   - KV에 남아 있던 `raidPlans` 값은 **다음 운영진 저장 때 사라진다**(이월 목록에서 빠졌으므로). 당장 지우지는 않는다.
