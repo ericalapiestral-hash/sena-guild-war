@@ -33,7 +33,7 @@ const CFG: Record<
 > = {
   siege: {
     title: '공성전 통계',
-    desc: '주차를 고르고 요일(월~일)마다 [편집]을 눌러 점수를 입력하고 [저장]하면 잠겨요. 각 요일 점수를 지난주 같은 요일과 비교해 등락(%)이 표시돼요. 점수는 [📷 캡처에서 읽기]로 결과 화면을 붙여넣으면 자동으로 채워져요. 커트라인은 [커트라인] 메뉴의 요일별 기준표를 따르고, 이하 점수는 미달로 표시돼요. 명단은 [길드원] 메뉴 등록자가 자동으로 들어옵니다.',
+    desc: '주차와 요일을 고르면 지난주 같은 요일의 점수와 비교할 수 있어요. 점수는 [점수 입력·수정]에서 직접 입력하거나 [캡처에서 읽기]로 불러온 뒤 [저장]하세요.',
     metric: '점수',
     field: 'siegeRounds',
     byDay: true,
@@ -47,7 +47,7 @@ const CFG: Record<
   },
   destroyer: {
     title: '파괴신 통계',
-    desc: '시즌별로 [편집]을 눌러 중간집계·최종 딜량을 입력하고 [저장]하면 잠겨요. 딜량은 [📷 캡처에서 읽기]로 결과 화면을 붙여넣으면 자동으로 채워지는데, 중간집계와 최종 집계 중 어디에 넣을지 고를 수 있어요. 중간집계는 총 딜량을 친 횟수로 나눈 1회 점수로 보여 주고(캡처에서 횟수도 같이 읽어요), 중간집계·시즌집계를 각각 전 시즌 같은 값과 비교해 차이를 표시해요. [커트라인] 메뉴의 파이 초월 단계별 기준 이하는 미달로 표시돼요. 명단은 [길드원] 메뉴 등록자가 자동으로 들어옵니다.',
+    desc: '중간집계는 총 딜량을 친 횟수로 나눈 1회 점수예요. [딜량 입력·수정]에서 직접 입력하거나 [캡처에서 읽기]로 중간집계와 최종 집계 중 채울 칸을 고른 뒤 [저장]하세요.',
     metric: '딜량',
     field: 'destroyerRounds',
     byDay: false,
@@ -64,7 +64,7 @@ const CFG: Record<
 }
 
 /**
- * 파괴신 표를 **뽑을 기준** — [표 인쇄]·[이미지 저장] 을 누르면 먼저 고른다(2026-09-30, 운영진 요청).
+ * 파괴신 표를 **뽑을 기준** — [표 인쇄]·[이미지 출력] 을 누르면 먼저 고른다(2026-09-30, 운영진 요청).
  *   perHit  중간집계 1회 기준 — 캡처 점수 ÷ 친 횟수(1회 점수) 높은 순
  *   total   중간집계 3회 기준 — 캡처에 찍힌 점수 그대로 높은 순(친 횟수와 상관없이)
  *   final   시즌 최종 점수 등수
@@ -113,6 +113,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
 
   const [selId, setSelId] = useState<string | null>(null)
   const [day, setDay] = useState<string>(todayWeekday())
+  const [outputActions, setOutputActions] = useState<HTMLDivElement | null>(null)
   /**
    * 주간 합계를 보고 있나.
    *
@@ -326,7 +327,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
 
       {(!guides || view === 'stats') && (
         <>
-      <p className="page-desc">{cfg.desc}</p>
+      <p className="page-desc stats-desc">{cfg.desc}</p>
 
       <div className="row" style={{ marginBottom: 12 }}>
         {rounds.map((r) => (
@@ -355,12 +356,14 @@ export function StatsPage({ kind }: { kind: Kind }) {
             <div className="row">
               {/* 파괴신은 뽑기 전에 기준(1회·3회·최종 등수)을 고른다 */}
               <button className="small" onClick={() => (cfg.byDay ? window.print() : setChoosing('print'))}>🖨 표 인쇄</button>
-              <button className="small" onClick={() => (cfg.byDay ? void saveImage() : setChoosing('image'))}>🖼 이미지 저장</button>
+              <div className="row" ref={setOutputActions}>
+                <button className="small" onClick={() => (cfg.byDay ? void saveImage() : setChoosing('image'))}>🖼 이미지 출력</button>
+              </div>
               {admin && (
-                <>
+                <div className="row">
                   <button className="small" onClick={() => renameRound(current)}>이름변경</button>
                   <button className="small danger" onClick={() => deleteRound(current)}>{cfg.roundName}삭제</button>
-                </>
+                </div>
               )}
             </div>
           </div>
@@ -433,6 +436,7 @@ export function StatsPage({ kind }: { kind: Kind }) {
             prevRoundLabel={prevRound?.label}
             prevRanks={prevRanks}
             misses={misses}
+            outputActions={weekView ? null : outputActions}
             onSaveAll={saveAll}
           />
           </div>
@@ -550,12 +554,12 @@ function WeekTotals({
               <th style={{ width: 58 }}>순위</th>
               <th>길드원</th>
               <th style={{ width: 62 }}>참여</th>
-              <th style={{ textAlign: 'right' }}>
+              <th className="stat-current stat-number" scope="col">주간 합계</th>
+              <th className="stat-number" scope="col">
                 전 주
-                {prevLabel && <span className="muted" style={{ fontWeight: 400, fontSize: '0.75rem' }}> ({prevLabel})</span>}
+                {prevLabel && <span className="stat-header-note">{prevLabel}</span>}
               </th>
-              <th style={{ textAlign: 'right' }}>주간 합계</th>
-              <th style={{ width: 150 }}>전주 대비</th>
+              <th className="stat-number" scope="col">전주 대비</th>
             </tr>
           </thead>
           <tbody>
@@ -584,9 +588,9 @@ function WeekTotals({
                       {r.played}<span style={{ fontWeight: 400, opacity: 0.6 }}>/{WEEKDAYS.length}</span>
                     </span>
                   </td>
-                  <td style={{ textAlign: 'right' }} className="num-tab muted">{fmt(prevTotal.get(r.name))}</td>
-                  <td style={{ textAlign: 'right' }}><b className="num-tab">{fmt(r.total)}</b></td>
-                  <td><Diff prev={prevTotal.get(r.name)} cur={r.total} /></td>
+                  <td className="stat-number"><b>{fmt(r.total)}</b></td>
+                  <td className="stat-number muted">{fmt(prevTotal.get(r.name))}</td>
+                  <td className="stat-number"><Diff prev={prevTotal.get(r.name)} cur={r.total} /></td>
                 </tr>
               )
             })}
@@ -715,7 +719,7 @@ function PrintContent({
   hidden?: Set<string>
   /** [커트라인] 메뉴의 기준표 — 화면 표와 같은 판정을 쓰도록 함께 넘긴다 */
   guide?: CutlineGuide
-  /** 파괴신: 뽑을 기준 — [표 인쇄]·[이미지 저장] 전에 고른 값. 없으면 autoBasis */
+  /** 파괴신: 뽑을 기준 — [표 인쇄]·[이미지 출력] 전에 고른 값. 없으면 autoBasis */
   basis?: DestroyerBasis | null
 }) {
   const printedAt = todayLocal()
@@ -746,17 +750,17 @@ function PrintContent({
             </div>
             <table className="print-table">
               {/* 이번 주 → 전 주 순서 (2026-09-30, 파괴신 인쇄본과 같은 순서로) */}
-              <thead><tr><th>순위</th><th>변동</th><th>길드원</th><th>참여</th><th>주간 합계</th><th>전 주</th><th>점수차</th></tr></thead>
+              <thead><tr><th>순위</th><th className="print-center">변동</th><th className="print-name">길드원</th><th>참여</th><th className="print-current">주간 합계</th><th>전 주</th><th>점수차</th></tr></thead>
               <tbody>
                 {rows.map((r) => {
                   const cur = rank.get(r.name)
                   return (
                     <tr key={r.name}>
                       <td>{cur ?? '-'}</td>
-                      <td>{moveText(prevRank.get(r.name), cur)}</td>
-                      <td>{r.name}</td>
+                      <td className="print-center">{moveText(prevRank.get(r.name), cur)}</td>
+                      <td className="print-name">{r.name}</td>
                       <td className="num-tab">{r.played}/{WEEKDAYS.length}</td>
-                      <td className="num-tab">{fmt(r.total)}</td>
+                      <td className="num-tab print-current">{fmt(r.total)}</td>
                       <td className="num-tab">{fmt(prevTotal.get(r.name))}</td>
                       <td className="num-tab">{diffText(prevTotal.get(r.name), r.total)}</td>
                     </tr>
@@ -799,16 +803,16 @@ function PrintContent({
             </div>
             <table className="print-table">
               {/* 이번 주 → 전 주 순서 (2026-09-30, 파괴신 인쇄본과 같은 순서로) */}
-              <thead><tr><th>순위</th><th>변동</th><th>길드원</th><th>이번 주</th><th>전 주</th><th>점수차</th><th>{cfg.deltaLabel}</th><th>미참여</th></tr></thead>
+              <thead><tr><th>순위</th><th className="print-center">변동</th><th className="print-name">길드원</th><th className="print-current">이번 주</th><th>전 주</th><th>점수차</th><th>{cfg.deltaLabel}</th><th>미참여</th></tr></thead>
               <tbody>
                 {ranked.map((e, i) => {
                   const m = misses?.get(e.name)
                   return (
                   <tr key={e.name}>
                     <td>{i + 1}</td>
-                    <td>{moveText(prevRankMap.get(e.name), i + 1)}</td>
-                    <td className={isFail(e) ? 'cell-fail' : ''}>{e.name}</td>
-                    <td className="num-tab">{fmt(e.value)}</td>
+                    <td className="print-center">{moveText(prevRankMap.get(e.name), i + 1)}</td>
+                    <td className={`print-name${isFail(e) ? ' cell-fail' : ''}`}>{e.name}</td>
+                    <td className="num-tab print-current">{fmt(e.value)}</td>
                     <td className="num-tab">{fmt(prevMap.get(e.name))}</td>
                     <td className="num-tab">{diffText(prevMap.get(e.name), e.value)}</td>
                     <td>{pctText(prevMap.get(e.name), e.value)}</td>
@@ -824,7 +828,7 @@ function PrintContent({
     )
   }
 
-  // 파괴신 — 뽑을 기준(basis)은 [표 인쇄]·[이미지 저장] 전에 고른다(2026-09-30).
+  // 파괴신 — 뽑을 기준(basis)은 [표 인쇄]·[이미지 출력] 전에 고른다(2026-09-30).
   //   perHit  이번 시즌 중간(1회) | 전 시즌 중간(1회) | 중간집계 대비 | 전 시즌 집계
   //   total   이번 시즌 중간(총)  | 전 시즌 중간(총)  | 중간집계 대비 | 전 시즌 집계
   //   final   이번 시즌 집계      | 전 시즌 집계      | 시즌집계 대비
@@ -918,16 +922,16 @@ function PrintContent({
   const midText = midView === 'perHit' ? midPrintText : totalText
   // 단위 괄호는 통째로 — '(1회·' / '총)' 으로 갈라졌다
   const unitTag = (u: string) => <span style={{ whiteSpace: 'nowrap' }}>({u})</span>
-  type Col = { key: string; head: ReactNode; cell: (e: StatEntry) => string }
+  type Col = { key: string; head: ReactNode; cell: (e: StatEntry) => string; current?: boolean }
   const seasonCols: Array<Col | false> = [
-    b === 'final' && { key: 'cur', head: '이번 시즌 집계', cell: (e) => fmt(e.value) },
+    b === 'final' && { key: 'cur', head: '이번 시즌 집계', cell: (e) => fmt(e.value), current: true },
     prevHasFinal && { key: 'prev', head: '전 시즌 집계', cell: (e) => fmt(prevMap.get(e.name)) },
     b === 'final' && seasonComparable && {
       key: 'dSeason', head: cfg.deltaLabel, cell: (e) => diffPctText(prevMap.get(e.name), e.value),
     },
   ]
   const midCols: Array<Col | false> = !midView ? [] : [
-    { key: 'curMid', head: <>이번 시즌 중간{unitTag(midView === 'perHit' ? unit : '총')}</>, cell: midText },
+    { key: 'curMid', head: <>이번 시즌 중간{unitTag(midView === 'perHit' ? unit : '총')}</>, cell: midText, current: true },
     midComparable && {
       key: 'prevMid',
       head: <>전 시즌 중간{unitTag(midView === 'perHit' ? prevUnit : '총')}</>,
@@ -955,10 +959,12 @@ function PrintContent({
             <> · 커트라인 {usedTiers.map((t) => `${t} ${fmt(tierCutOf(t))}`).join(' / ')}
               {typeof current.cutline === 'number' && `${usedTiers.length ? ' / ' : ''}${usedTiers.length ? '기본 ' : ''}${fmt(current.cutline)}`} 이하 미달</>
           )}
+        </div>
+        <div className="print-sub">
           {/* 뽑아서 돌리는 표라 기준을 표 밖에도 적어 둔다 — 숫자만 보면 무엇의 순위인지 모른다 */}
-          {b === 'perHit' && <> · 1회 점수(캡처 점수 ÷ 친 횟수) 높은 순{unit === '1회·총' && ', 횟수가 없는 사람은 총 딜량(총)·순위 없음'}</>}
-          {b === 'total' && <> · 캡처 점수 그대로 높은 순(괄호는 친 횟수)</>}
-          {b === 'final' && <> · 최종 집계 높은 순</>}
+          {b === 'perHit' && <>1회 점수(캡처 점수 ÷ 친 횟수) 높은 순{unit === '1회·총' && ', 횟수가 없는 사람은 총 딜량(총)·순위 없음'}</>}
+          {b === 'total' && <>캡처 점수 그대로 높은 순(괄호는 친 횟수)</>}
+          {b === 'final' && <>최종 집계 높은 순</>}
           {b === 'final' && curRanked.some((e) => typeof e.value !== 'number') && (auto
             ? <>, 최종이 아직 없는 사람은 중간집계 점수로 순위</>
             : <>, 최종이 아직 없는 사람은 순위 없음(-)</>)}
@@ -968,19 +974,19 @@ function PrintContent({
         <table className="print-table">
           <thead>
             <tr>
-              <th>순위</th><th>길드원</th>
-              {cols.map((c) => <th key={c.key}>{c.head}</th>)}
+              <th>순위</th><th className="print-name">길드원</th>
+              {cols.map((c) => <th key={c.key} className={c.current ? 'print-current' : undefined}>{c.head}</th>)}
             </tr>
           </thead>
           <tbody>
             {curRanked.map((e) => (
               <tr key={e.name}>
                 <td>{rankOf(e) ?? '-'}</td>
-                <td className={isFail(e) ? 'cell-fail' : ''}>
+                <td className={`print-name${isFail(e) ? ' cell-fail' : ''}`}>
                   {e.name}
                   {tierOf?.get(e.name) && <span className="print-tier">{tierShort(tierOf.get(e.name))}</span>}
                 </td>
-                {cols.map((c) => <td key={c.key} className="num-tab">{c.cell(e)}</td>)}
+                {cols.map((c) => <td key={c.key} className={c.current ? 'num-tab print-current' : 'num-tab'}>{c.cell(e)}</td>)}
               </tr>
             ))}
           </tbody>
@@ -1053,6 +1059,7 @@ function EntryTable({
   prevLabel,
   finalLabel,
   prevRoundLabel,
+  outputActions,
   onSaveAll,
 }: {
   roster: string[]
@@ -1094,6 +1101,7 @@ function EntryTable({
   prevLabel: string
   finalLabel: string
   prevRoundLabel?: string
+  outputActions: HTMLDivElement | null
   onSaveAll: (list: StatEntry[]) => void
 }) {
   const [editing, setEditing] = useState(false)
@@ -1268,6 +1276,13 @@ function EntryTable({
 
   return (
     <div style={{ marginTop: 14 }}>
+      {admin && editing && outputActions && createPortal(
+        <>
+          <button className="small primary" onClick={save}>💾 저장</button>
+          <button className="small" onClick={cancel}>취소</button>
+        </>,
+        outputActions,
+      )}
       <div className="row between" style={{ marginBottom: 8 }}>
         {heading ? <div className="cc-sec">{heading}</div> : <span />}
         {admin && !editing && <button className="primary small" onClick={startEdit}>✏️ {metric} 입력·수정</button>}
@@ -1277,7 +1292,7 @@ function EntryTable({
             {/* 손으로 입력하면 순서를 얼려 둔 채로 두다가, 다 넣고 나서 이걸로 정렬 */}
             <button className="small" title="지금 입력된 값 기준으로 표를 점수순으로 다시 정렬합니다"
               onClick={() => setEditOrder(rankedNames(draft, baseNames))}>↕ 점수순 다시 정렬</button>
-            <span className="delta up" style={{ fontSize: '0.85rem' }}>✏️ 편집 중 — 아래 [저장]을 눌러야 반영돼요</span>
+            <span className="muted" role="status">편집 중</span>
           </span>
         )}
       </div>
@@ -1353,19 +1368,19 @@ function EntryTable({
         <table className="stat-table">
           <thead>
             <tr>
-              <th style={{ width: prevRanks && !editing ? 58 : 44 }}>{editing ? '#' : '순위'}</th>
+              <th style={{ width: prevRanks && !editing ? 58 : 44 }}>순위</th>
               <th>길드원</th>
-              {showPrev && <th style={{ textAlign: 'right' }}>{prevLabel}{prevRoundLabel ? <span className="muted" style={{ fontWeight: 400, fontSize: '0.75rem' }}> ({prevRoundLabel})</span> : ''}</th>}
               {/* 보기: 1회 점수(총 ÷ 횟수) / 편집: 캡처에 찍히는 그대로 총계와 횟수를 넣는다 */}
               {showMid && (
-                <th style={{ textAlign: 'right' }} title={editing ? undefined : '총 딜량 ÷ 친 횟수. 횟수가 없는 기록은 총 딜량에 \'총\' 이 붙어요'}>
+                <th className="stat-current stat-number" title={editing ? undefined : '총 딜량 ÷ 친 횟수. 횟수가 없는 기록은 총 딜량에 \'총\' 이 붙어요'}>
                   중간집계
-                  <span className="muted" style={{ fontWeight: 400, fontSize: '0.75rem' }}>{editing ? ' (총 · 횟수)' : ` (${midUnit(rows)})`}</span>
+                  <span className="stat-header-note">{editing ? '총 · 횟수' : midUnit(rows)}</span>
                 </th>
               )}
-              <th style={{ textAlign: 'right' }}>{showMid ? finalLabel : metric}</th>
-              <th style={{ width: showMid ? 150 : 100 }} title={showMid ? '이번 시즌 집계 − 전 시즌 집계' : undefined}>{deltaLabel}</th>
-              {showMid && <th style={{ width: 150 }} title="이번 시즌 중간집계 − 전 시즌 중간집계 (1회 점수끼리)">중간집계 대비</th>}
+              <th className="stat-current stat-number">{showMid ? finalLabel : metric}</th>
+              {showPrev && <th className="stat-number">{prevLabel}{prevRoundLabel && <span className="stat-header-note">{prevRoundLabel}</span>}</th>}
+              <th className="stat-number" title={showMid ? '이번 시즌 집계 − 전 시즌 집계' : undefined}>{deltaLabel}</th>
+              {showMid && <th className="stat-number" title="이번 시즌 중간집계 − 전 시즌 중간집계 (1회 점수끼리)">중간집계 대비</th>}
               {showVerdict && <th style={{ width: 64 }}>판정</th>}
               {showJoined && <th style={{ width: 60 }}>참여</th>}
               {misses && <th style={{ width: 84 }} title="전체 기록 누적 — 점수가 안 들어간 요일 수 / 그 사람 첫 기록 이후 전체 요일 수">미참여</th>}
@@ -1377,7 +1392,7 @@ function EntryTable({
             {rows.length === 0 && (
               <tr><td colSpan={cols} className="muted">[길드원] 메뉴에 등록된 사람이 없어요. 먼저 길드원을 등록해주세요.</td></tr>
             )}
-            {displayRows.map((e, i) => (
+            {displayRows.map((e) => (
               <tr key={e.name} className={isFail(e) ? 'row-fail' : ''}>
                 <td>
                   <b>{rankOf(e) ?? '-'}</b>
@@ -1390,29 +1405,29 @@ function EntryTable({
                   {tierOf?.get(e.name) && <span className="muted" style={{ marginLeft: 4, fontSize: '0.72rem' }}>{tierShort(tierOf.get(e.name))}</span>}
                   {!rosterSet.has(e.name) && <span className="muted" style={{ marginLeft: 4, fontSize: '0.75rem' }}>(외부)</span>}
                 </td>
-                {showPrev && <td style={{ textAlign: 'right' }} className="num-tab muted">{fmt(prevValues.get(e.name))}</td>}
-                {showMid && <td style={{ textAlign: 'right' }}>{editing ? (
+                {showMid && <td className="stat-number stat-current">{editing ? (
                   <span className="mid-edit">
-                    <input type="number" value={e.mid ?? ''} placeholder="0" className="num-tab"
+                    <input type="number" value={e.mid ?? ''} placeholder="0" className="num-tab" aria-label={`${e.name} 중간집계 총 딜량`}
                       onChange={(ev) => setField(e.name, { mid: ev.target.value === '' ? undefined : Number(ev.target.value) })}
                       style={{ width: 120, textAlign: 'right' }} />
                     {/* 친 횟수 — 캡처로 들어오지만 손으로도 고칠 수 있게 */}
-                    <input type="number" value={e.midHits ?? ''} placeholder="회" className="num-tab mid-hits-input"
+                    <input type="number" value={e.midHits ?? ''} placeholder="회" className="num-tab mid-hits-input" aria-label={`${e.name} 친 횟수`}
                       min={1} step={1} title="친 횟수 — 넣으면 보기 화면에서 1회 점수(총 ÷ 횟수)로 바뀌어요"
                       onChange={(ev) => setField(e.name, { midHits: ev.target.value === '' ? undefined : Number(ev.target.value) })} />
                   </span>
                 ) : (<MidCell e={e} />)}</td>}
-                <td style={{ textAlign: 'right' }}>{editing ? (
-                  <input type="number" value={e.value ?? ''} placeholder="0" className="num-tab"
+                <td className="stat-number">{editing ? (
+                  <input type="number" value={e.value ?? ''} placeholder="0" className="num-tab" aria-label={`${e.name} ${showMid ? finalLabel : metric}`}
                     onChange={(ev) => setField(e.name, { value: ev.target.value === '' ? undefined : Number(ev.target.value) })}
                     style={{ width: 120, textAlign: 'right' }} />
-                ) : (<b className="num-tab">{fmt(e.value)}</b>)}</td>
+                ) : (<b>{fmt(e.value)}</b>)}</td>
+                {showPrev && <td className="stat-number muted">{fmt(prevValues.get(e.name))}</td>}
                 {/* 차이(절대값) + %.
                     ★ 파괴신 시즌집계 대비는 **최종끼리만** 비교한다(effOf 로 중간집계에 떨어뜨리지
                       않는다). 시즌 도중에 이번 시즌 중간집계를 전 시즌 최종과 빼면 전원이 크게
                       떨어진 것처럼 나왔다 — 시즌 도중 비교는 옆의 '중간집계 대비' 가 맡는다. */}
-                <td><Diff prev={prevValues.get(e.name)} cur={showMid ? e.value : effOf(e)} /></td>
-                {showMid && <td><MidDiff prev={prevEntries?.get(e.name)} cur={e} /></td>}
+                <td className="stat-number"><Diff prev={prevValues.get(e.name)} cur={showMid ? e.value : effOf(e)} /></td>
+                {showMid && <td className="stat-number"><MidDiff prev={prevEntries?.get(e.name)} cur={e} /></td>}
                 {showVerdict && <td>{typeof effOf(e) === 'number' ? (isFail(e) ? <span className="badge lose">미달</span> : <span className="badge win">통과</span>) : <span className="muted">—</span>}</td>}
                 {showJoined && <td>{editing ? (
                   <input type="checkbox" checked={!!e.joined} onChange={(ev) => setField(e.name, { joined: ev.target.checked })} />
@@ -1426,8 +1441,8 @@ function EntryTable({
                     </span>
                   )
                 })()}</td>}
-                <td>{editing ? (
-                  <input value={e.memo ?? ''} placeholder="메모" onChange={(ev) => setField(e.name, { memo: ev.target.value })} style={{ width: '100%', minWidth: 90 }} />
+                <td className="stat-memo">{editing ? (
+                  <input value={e.memo ?? ''} placeholder="메모" aria-label={`${e.name} 메모`} onChange={(ev) => setField(e.name, { memo: ev.target.value })} style={{ width: '100%', minWidth: 90 }} />
                 ) : (<span className="muted">{e.memo || ''}</span>)}</td>
                 {editing && <td>{!rosterSet.has(e.name) && <button className="small danger" title="이 외부 인원 기록 삭제 (저장 시 반영)" onClick={() => {
                   // 이번 편집에서 방금 추가한 이름이면 목록에서만 빼고,
@@ -1441,19 +1456,12 @@ function EntryTable({
         </table>
       </div>
 
-      {/* 하단 저장/취소 (편집 모드) */}
       {admin && editing && (
-        <>
-          <div className="row" style={{ marginTop: 12 }}>
-            <input placeholder="외부(비길드원) 이름 추가" value={newName} onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') addExternal() }} />
-            <button className="small" onClick={addExternal}>+ 추가</button>
-          </div>
-          <div className="row" style={{ marginTop: 14, justifyContent: 'flex-end', gap: 10 }}>
-            <button onClick={cancel}>취소</button>
-            <button className="primary" onClick={save}>💾 저장</button>
-          </div>
-        </>
+        <div className="row" style={{ marginTop: 12 }}>
+          <input placeholder="외부(비길드원) 이름 추가" value={newName} onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') addExternal() }} />
+          <button className="small" onClick={addExternal}>+ 추가</button>
+        </div>
       )}
     </div>
   )

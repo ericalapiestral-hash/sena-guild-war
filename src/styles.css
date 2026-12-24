@@ -844,20 +844,25 @@ h2 { font-size: 1.18rem; letter-spacing: -0.028em; margin: 28px 0 10px; font-wei
 .print-root .print-meta { font-size: 11px; color: #555; flex: 0 0 auto; white-space: nowrap; }
 .print-root .print-block { margin-bottom: 16px; break-inside: avoid; page-break-inside: avoid; }
 .print-root .print-block h3 { margin: 0 0 2px; font-size: 14px; color: #000; line-height: 1.4; word-break: keep-all; }
-.print-root .print-sub { font-weight: 400; font-size: 11px; color: #555; margin-bottom: 6px; line-height: 1.5; word-break: keep-all; overflow-wrap: break-word; }
-.print-root .print-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.print-root .print-table th, .print-root .print-table td { border: 1px solid #999; padding: 4px 8px; color: #000; }
+.print-root .print-sub { font-weight: 400; font-size: 12px; color: #454b54; margin-bottom: 6px; line-height: 1.5; word-break: keep-all; overflow-wrap: break-word; }
+.print-root .print-table {
+  width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.4;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.print-root .print-table th, .print-root .print-table td { border: 1px solid #bcc3cd; padding: 5px 7px; color: #16191e; text-align: right; }
 .print-root .print-table th:first-child, .print-root .print-table td:first-child { text-align: center; width: 40px; }
-.print-root .print-table th:nth-child(2), .print-root .print-table td:nth-child(2) { text-align: left; }
-.print-root .print-table th:nth-child(n+3), .print-root .print-table td:nth-child(n+3) { text-align: right; }
+.print-root .print-table .print-center { text-align: center; }
+.print-root .print-table .print-name { text-align: left; }
 /* 본문 칸은 전부 한 줄로 — '1,763,668 (3회)' 의 '(3회)' 만 다음 줄로 떨어졌다.
    숫자 칸만 막으면 남은 폭을 이름 칸이 떠안아 '가/가' 처럼 한 글자씩 꺾였다.
    표가 600px 를 넘으면 이미지 저장이 캡처 폭을 표에 맞춰 넓힌다(saveImage). 머리줄은 꺾여도 된다. */
 .print-root .print-table td { white-space: nowrap; }
 /* 머리줄은 띄어쓰기에서만 꺾는다 — 표가 최소 폭으로 잡히면 '길/드/원' 처럼 한 글자씩 꺾였다 */
-.print-root .print-table th { word-break: keep-all; }
-.print-root .print-table thead th { background: #eee !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-.print-root .print-table td.cell-fail { background: #f4bfba !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.print-root .print-table th { word-break: keep-all; font-size: inherit; font-weight: 700; background: #ecf0f5; }
+.print-root .print-table th.print-current { background: #dce5f2; }
+.print-root .print-table td.print-current { font-weight: 700; }
+.print-root .print-table tbody tr:nth-child(even) td:not(.cell-fail) { background: #f6f8fa; }
+.print-root .print-table tbody td.cell-fail { background: #f4bfba; }
 @media print {
   @page { margin: 12mm; }
   /* print-root가 있는 페이지(통계 인쇄)에서만 앱을 숨김 — 다른 페이지 일반 인쇄는 그대로 */
@@ -893,7 +898,16 @@ h2 { font-size: 1.18rem; letter-spacing: -0.028em; margin: 28px 0 10px; font-wei
    가로 스크롤로 넘긴다. 메모만 예외로 접히게 둔다(길어서 표를 끝없이 늘린다). */
 .stat-table { width: auto; min-width: 100%; }
 .stat-table th, .stat-table td { white-space: nowrap; }
-.stat-table th:last-child, .stat-table td:last-child { white-space: normal; }
+.stat-table th { background: var(--surface-2); color: var(--text); font-size: 0.9rem; font-weight: 700; }
+.stat-table th.stat-current { background: var(--accent-soft); color: var(--accent-strong); }
+.stat-table td.stat-current { font-weight: 700; }
+.stat-table .stat-header-note {
+  display: block; color: var(--text-2); font-size: 0.8rem; font-weight: 400;
+  margin-left: auto; max-width: 14ch; white-space: normal; word-break: keep-all; overflow-wrap: anywhere;
+}
+.stat-table .stat-number { text-align: right; font-variant-numeric: tabular-nums; }
+.stat-table td.stat-memo { max-width: 24ch; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
+.stat-table tbody tr:nth-child(even):not(.row-fail):not(:hover) td { background: var(--surface-2); }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
 th { color: var(--text-3); font-size: 0.82rem; font-weight: 600; text-transform: none; }
@@ -910,14 +924,14 @@ tbody tr:hover td { background: var(--surface-2); }
 
 .toc { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; }
 
-/* ---- 홈 대시보드 ---- */
+/* ---- 통계 요약 ---- */
+.stats-desc { word-break: keep-all; overflow-wrap: anywhere; }
 .stat-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
   margin-bottom: 22px;
 }
-@media (max-width: 520px) { .stat-tiles { grid-template-columns: 1fr 1fr; } }
 .stat-tile {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -942,6 +956,12 @@ tbody tr:hover td { background: var(--surface-2); }
 }
 input.num-tab { font-variant-numeric: tabular-nums; }
 .stat-tile .label { color: var(--text-2); font-size: 0.86rem; }
+@media (max-width: 520px) {
+  .stat-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .stat-tile { padding: 12px 9px; overflow-wrap: anywhere; }
+  .stat-tile .num { font-size: clamp(1.1rem, 4.5vw, 1.65rem); }
+  .stat-tile .label { word-break: keep-all; }
+}
 
 /* ---- 관리자 로그인 ---- */
 .nav-lock { color: var(--text-2) !important; font-weight: 600; }
