@@ -1,17 +1,25 @@
 import { useEffect, useRef, useState } from 'react'
 import { MAX_PARALLEL_READS, mergeReadings, OcrBatch, type OcrRow } from '../lib/ocr'
 import { createScrollSampler, LAST_RANK, scanProgress } from '../lib/rankingScan'
+import { createFastRanking } from '../lib/fastRanking'
 
 type ReadFrame = (file: Blob, signal: AbortSignal, batch: OcrBatch) => Promise<OcrRow[]>
 
-async function frameOf(video: HTMLVideoElement) {
-  const canvas = document.createElement('canvas')
+type Instant = { roster: string[]; record: (file: Blob, rows: OcrRow[]) => void }
+
+function frameOf(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
   const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight))
-  canvas.width = Math.round(video.videoWidth * scale)
-  canvas.height = Math.round(video.videoHeight * scale)
-  const context = canvas.getContext('2d')
+  const width = Math.round(video.videoWidth * scale)
+  const height = Math.round(video.videoHeight * scale)
+  if (canvas.width !== width) canvas.width = width
+  if (canvas.height !== height) canvas.height = height
+  const context = canvas.getContext('2d', { willReadFrequently: true })
   if (!context) throw new Error('캡처 실패')
   context.drawImage(video, 0, 0, canvas.width, canvas.height)
+  return canvas
+}
+
+function encode(canvas: HTMLCanvasElement) {
   return new Promise<Blob>((resolve, reject) =>
     canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('캡처 실패')), 'image/jpeg', 0.96))
 }
@@ -19,8 +27,10 @@ async function frameOf(video: HTMLVideoElement) {
 // 판독이 몇 초씩 걸려도 그 사이에 지나가는 행은 계속 수집한다.
 // 응답이 도착한 순서대로 합치고 완료·중지 시 남은 대기열과 진행 중인 요청을 모두 취소한다.
 function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: OcrRow[], read: ReadFrame,
-  onRows: (rows: OcrRow[]) => void, onPending: (count: number) => void, finish: (reason: string) => void) {
+  onRows: (rows: OcrRow[]) => void, onPending: (count: number) => void, finish: (reason: string) => void,
+  instant?: Instant) {
   const sampler = createScrollSampler()
+  const canvas = document.createElement('canvas')
   const batch = new OcrBatch(signal)
   const queue: Array<{ file: Blob; count: number; release: () => void }> = []
   let merged = initial
@@ -28,6 +38,19 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
   let capturing = false
   let failures = 0
   let lastCapture = performance.now()
+  let first = true
+  let nearEnd = false
+  let fast: ReturnType<typeof createFastRanking> | undefined
+  let fastWidth = 0
+
+  function accept(added: OcrRow[]) {
+    failures = 0
+    merged = mergeReadings(merged, added)
+    onRows(merged)
+    const { ranks, complete } = scanProgress(merged)
+    nearEnd = !!instant && !ranks.has(LAST_RANK) && (ranks.has(LAST_RANK - 1) || ranks.has(LAST_RANK - 2))
+    if (complete) finish('complete')
+  }
 
   async function drain() {
     if (active >= MAX_PARALLEL_READS) return
@@ -38,13 +61,8 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
         const added = await read(item.file, signal, batch).catch(() => [])
         if (signal.aborted) return
         if (added.length) {
-          failures = 0
-          merged = mergeReadings(merged, added)
-          onRows(merged)
-          if (scanProgress(merged).complete) {
-            finish('complete')
-            return
-          }
+          accept(added)
+          if (signal.aborted) return
         } else if (++failures >= 3) {
           finish('순위표를 읽지 못해 공유를 종료했어요. 닉네임과 점수가 보이는 게임 창을 선택해 주세요.')
           return
@@ -68,15 +86,35 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
     }
     if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return
     try {
-      const frame = sampler(video, now)
+      // 빠른 스크롤 중에 좌표를 찾은 프레임과 숫자를 읽는 프레임이 달라지지 않게 한다.
+      const frame = sampler(instant ? frameOf(video, canvas) : video, now, nearEnd)
       if (!frame) return
       capturing = true
-      const file = await frameOf(video)
+      if (!instant) frameOf(video, canvas)
+      const encoding = encode(canvas)
+      let local: OcrRow[] | undefined
+      // 첫 장은 길드 총점을 얻기 위해 서버로 보낸다. 다음 장부터는 응답 대기열을 거치지 않는다.
+      if (!first && instant) {
+        try {
+          if (!fast || fastWidth !== canvas.width) {
+            fast = createFastRanking(instant.roster, canvas.width)
+            fastWidth = canvas.width
+          }
+          local = fast(canvas, frame.centers, merged)
+        } catch { /* 지원하지 않는 글꼴·캔버스에서는 기존 판독을 사용한다. */ }
+      }
+      first = false
+      const file = await encoding
       if (signal.aborted) return
+      lastCapture = now
+      if (local && instant) {
+        instant.record(file, local)
+        accept(local)
+        return
+      }
       // 빠르게 여러 번 왕복하더라도 마지막 화면을 담을 자리를 남긴다.
       if (queue.length >= 15) queue.pop()?.release()
       queue.push({ file, ...frame })
-      lastCapture = now
       onPending(queue.length + active)
       void drain()
     } catch {
@@ -95,8 +133,9 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
   void tick()
 }
 
-export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
+export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, instant }: {
   busy: boolean
+  instant?: Instant
   rows: OcrRow[]
   onRead: ReadFrame
   onRows: (rows: OcrRow[]) => void
@@ -106,6 +145,7 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
   const session = useRef<AbortController | null>(null)
   const [phase, setPhase] = useState<'idle' | 'connecting' | 'sharing'>('idle')
   const [pending, setPending] = useState(0)
+  const [quick, setQuick] = useState(true)
   const [message, setMessage] = useState('')
   const progress = scanProgress(rows)
   useEffect(() => () => session.current?.abort(), [])
@@ -143,7 +183,7 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
       stream.getVideoTracks()[0].addEventListener('ended', () => stop('stopped'), { once: true, signal })
       video.srcObject = stream
       setPhase('sharing')
-      watchRanking(video, signal, rows, onRead, onRows, setPending, stop)
+      watchRanking(video, signal, rows, onRead, onRows, setPending, stop, quick ? instant : undefined)
     } catch (err) {
       if (signal.aborted) return
       stop(err instanceof DOMException && err.name === 'NotAllowedError'
@@ -187,10 +227,17 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
         </strong>
       ) : !progress.complete && (
         <>
+          {instant && <label className="ocr-mode">
+            <input type="checkbox" checked={quick} disabled={busy} onChange={e => setQuick(e.target.checked)} />
+            <strong>빠른 화면 공유</strong>
+            <span className="muted">{quick ? '명단과 점수를 기기에서 바로 대조해요' : '모든 화면을 AI로 판독해요'}</span>
+          </label>}
           <button type="button" className="primary" disabled={busy} onClick={() => void startSharing()}>
             {progress.count ? '게임 창 공유로 이어 읽기' : '게임 창 공유 · 자동 판독'}
           </button>
-          <p className="muted">게임 창만 선택해 주세요. 공유 즉시 순위표 화면을 서버로 보내 판독합니다. 1위부터 천천히 내리면 30위까지 읽고 자동으로 종료합니다.</p>
+          <p className="muted">게임 창만 선택해 주세요. {instant && quick
+            ? '총점 확인용 첫 화면과 판독이 어려운 구간만 서버로 보냅니다.'
+            : '공유 즉시 순위표 화면을 서버로 보내 판독합니다.'} 1~30위를 모두 읽으면 공유가 종료됩니다.</p>
           {message === 'stopped' && progress.count > 0 && <p className="muted" role="status">판독을 멈췄어요. {progress.count}명까지 읽었습니다.</p>}
           {message && message !== 'complete' && message !== 'stopped' && <p className="ocr-error" role="status">{message}</p>}
         </>

@@ -34,7 +34,7 @@ const SCORE_X = 182
 type Signature = Uint16Array
 
 /** 점수 글자의 가로 명암 변화를 이용한다. 다른 배경색과 스크롤 위치에서도 행을 찾는다. */
-export function visibleRows(data: Uint8ClampedArray): Signature[] {
+function rowCenters(data: Uint8ClampedArray) {
   const centers: number[] = []
   let start = -1
   let end = -1
@@ -50,7 +50,7 @@ export function visibleRows(data: Uint8ClampedArray): Signature[] {
     }
     if (start >= 0 && (y - end >= 3 || y === HEIGHT - 1)) {
       const center = Math.round((start + end) / 2)
-      if (end - start >= 3 && end - start <= 18 && center >= 14 && center < HEIGHT - 4) centers.push(center)
+      if (end - start >= 3 && end - start <= 18 && center >= 14 && center < HEIGHT - 7) centers.push(center)
       start = -1
     }
   }
@@ -59,7 +59,10 @@ export function visibleRows(data: Uint8ClampedArray): Signature[] {
     const gap = Math.abs(y - other)
     return gap >= 29 && gap <= 57
   }))
-  if (lines.length < 3) return []
+  return lines.length < 3 ? [] : lines
+}
+
+export function visibleRows(data: Uint8ClampedArray, lines = rowCenters(data)): Signature[] {
   return lines.map(center => {
     // 글자 획의 세로 합을 쓰면 스크롤 중 1~2px 흔들리는 같은 줄을 알아볼 수 있다.
     const ink = new Uint16Array(WIDTH / 2 * 3)
@@ -107,13 +110,13 @@ function newRowCount(lines: Signature[], seen: Set<Signature[]>) {
   return lines.length - covered.size
 }
 
-/** 새 줄이 세 개 모이면 움직이는 중에도 읽고, 마지막 한두 줄은 화면이 멈췄을 때 읽는다. */
+/** 새 줄이 세 개 모이면 읽는다. 끝 순위에 도달한 경우엔 한 줄만 바뀌어도 즉시 읽는다. */
 export function createRowTracker() {
   const seen = new Set<Signature[]>()
   let previous: Signature[] = []
   let capturedHere = false
   let settledAt = 0
-  return (lines: Signature[], now: number) => {
+  return (lines: Signature[], now: number, nearEnd = false) => {
     if (lines.length !== previous.length || lines.some((line, i) => !sameRow(line, previous[i]))) {
       settledAt = now
       capturedHere = false
@@ -121,7 +124,7 @@ export function createRowTracker() {
     previous = lines
     if (!lines.length || capturedHere) return
     const added = newRowCount(lines, seen)
-    if (!added || (added < 3 && now - settledAt < 300)) return
+    if (!added || (!nearEnd && added < 3 && now - settledAt < 300)) return
     capturedHere = true
     seen.add(lines)
     return { count: lines.length, release: () => seen.delete(lines) }
@@ -135,10 +138,13 @@ export function createScrollSampler() {
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('화면 분석을 시작할 수 없어요.')
   const track = createRowTracker()
-  return (video: HTMLVideoElement, now: number) => {
-    const w = video.videoWidth
-    const h = video.videoHeight
-    ctx.drawImage(video, w * 0.55, h * 0.22, w * 0.352, h * 0.508, 0, 0, WIDTH, HEIGHT)
-    return track(visibleRows(ctx.getImageData(0, 0, WIDTH, HEIGHT).data), now)
+  return (source: HTMLVideoElement | HTMLCanvasElement, now: number, nearEnd = false) => {
+    const w = 'videoWidth' in source ? source.videoWidth : source.width
+    const h = 'videoHeight' in source ? source.videoHeight : source.height
+    ctx.drawImage(source, w * 0.55, h * 0.22, w * 0.352, h * 0.508, 0, 0, WIDTH, HEIGHT)
+    const data = ctx.getImageData(0, 0, WIDTH, HEIGHT).data
+    const lines = rowCenters(data)
+    const frame = track(visibleRows(data, lines), now, nearEnd)
+    if (frame) return { ...frame, centers: lines.map(y => 0.22 + (y + 0.5) * 0.508 / HEIGHT) }
   }
 }

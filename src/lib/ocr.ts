@@ -43,7 +43,7 @@ export interface OcrRow {
 }
 
 export type OcrMode = 'single' | 'verify'
-export type OcrSource = 'dual' | 'single' | 'fallback' | 'limit' | 'local'
+export type OcrSource = 'dual' | 'single' | 'fallback' | 'limit' | 'local' | 'instant'
 
 export const MAX_PARALLEL_READS = 4
 

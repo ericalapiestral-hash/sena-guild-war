@@ -9,6 +9,7 @@ const sourceNames: Record<OcrSource, string> = {
   fallback: '한 모델만 판독',
   limit: '잔여 한도 1회로 단일 판독',
   local: '브라우저 판독',
+  instant: '기기 즉시 판독',
 }
 
 function invalidValue(row: OcrRow, withCount: boolean) {
@@ -279,10 +280,14 @@ export function ScoreImport({
       <label className="ocr-mode">
         <input type="checkbox" checked={verify} disabled={busy || scanning} onChange={e => setVerify(e.target.checked)} />
         <strong>AI 교차 확인</strong>
-        <span className="muted">{verify ? '두 모델이 따로 읽어요 · 장당 2회' : '빠른 판독 · 장당 1회'}</span>
+        <span className="muted">{verify ? '서버로 보낸 화면을 두 모델이 읽어요 · 장당 2회' : '서버 판독 · 장당 1회'}</span>
       </label>
 
       <ScoreScreenCapture busy={busy} rows={all} onRead={readScreen} onRows={setRows}
+        instant={metric === '점수' ? {
+          roster: candidates,
+          record: (file, rows) => recordCapture(file, { rows, source: 'instant', text: rows.map(r => r.raw).join('\n') }),
+        } : undefined}
         onActive={active => {
           setScanning(active)
           if (active) {

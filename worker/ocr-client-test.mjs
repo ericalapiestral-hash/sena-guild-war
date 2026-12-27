@@ -2,9 +2,30 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRowTracker, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
+import { fastRows, parseDigits } from '../src/lib/fastRanking.ts'
 import { compareReadings, mergeReadings, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
+
+test('즉시 판독은 정상적인 세 자리 숫자 구분과 실제 0만 허용한다', () => {
+  assert.equal(parseDigits('0'), 0)
+  assert.equal(parseDigits('1,234,567'), 1234567)
+  for (const s of ['', '00', '03,018', '11,22', '1234,567', '123,4,561', '?,999', '9,999,', '12345678']) {
+    assert.equal(parseDigits(s), undefined)
+  }
+})
+
+test('즉시 판독은 연속된 순위와 서로 다른 명단 일치가 필요하다', () => {
+  const a = { rank: 26, name: '저녁', score: 200 }
+  const b = { rank: 27, name: '새벽', score: 200 }
+  const c = { rank: 28, name: '아침', score: 0 }
+  assert.deepEqual(fastRows([a,b,c]).map(r => r.matched), ['저녁','새벽','아침'])
+  for (const patch of [{ rank: 27 }, { rank: 29 }, { name: '새벽' }, { score: 300 }, { name: undefined }, { score: undefined }]) {
+    assert.equal(fastRows([a, b, { ...c, ...patch }]), undefined)
+  }
+  assert.equal(fastRows([a,b]), undefined)
+  assert.equal(fastRows([a,b,c].map(r => ({ ...r, rank: r.rank + 3 }))), undefined)
+})
 
 test('서버 응답을 기다리지 않고 다음 장을 준비하되 같은 계정의 업로드에는 간격을 둔다', async () => {
   const batch = new OcrBatch(new AbortController().signal)
@@ -161,6 +182,19 @@ test('자동 판독은 움직이는 중에도 새 구간을 골라내고 정지�
   assert.ok(!track(view(1), 1200))
   first.release()
   assert.ok(track(view(1), 1600))
+})
+
+test('마지막 한 줄은 화면이 멈추기 전에도 한 번만 전달한다', () => {
+  const track = createRowTracker()
+  const view = n => Array.from({ length: 5 }, (_, i) => {
+    const pixels = new Uint16Array(32)
+    pixels[n + i] = 800
+    return pixels
+  })
+  assert.ok(track(view(25), 0))
+  assert.ok(track(view(26), 100, true))
+  assert.ok(!track(view(26), 190, true))
+  assert.ok(!track(view(26), 510))
 })
 
 test('점수 열은 밝은 표와 어두운 표 모두 감지하고 빈 창에서는 전송하지 않는다', () => {
