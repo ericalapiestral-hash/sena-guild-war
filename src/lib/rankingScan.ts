@@ -116,7 +116,7 @@ export function createRowTracker() {
   let previous: Signature[] = []
   let capturedHere = false
   let settledAt = 0
-  return (lines: Signature[], now: number, nearEnd = false) => {
+  return (lines: Signature[], now: number, nearEnd = false, readEarly?: () => boolean) => {
     if (lines.length !== previous.length || lines.some((line, i) => !sameRow(line, previous[i]))) {
       settledAt = now
       capturedHere = false
@@ -124,27 +124,104 @@ export function createRowTracker() {
     previous = lines
     if (!lines.length || capturedHere) return
     const added = newRowCount(lines, seen)
-    if (!added || (!nearEnd && added < 3 && now - settledAt < 300)) return
+    if (!added) return
+    // 두 줄이 새로 보이면 기기에서 확실히 읽을 수 있는 경우에 한해 겹치는 줄을 더 확보한다.
+    if (!nearEnd && added < 3 && now - settledAt < 300 && !(added === 2 && readEarly?.())) return
     capturedHere = true
     seen.add(lines)
     return { count: lines.length, release: () => seen.delete(lines) }
   }
 }
 
+// 16:9 원본의 카드 오른쪽 끝은 x=1737, 한 줄 간격은 114px이다.
+// 창 테두리와 검은 여백은 제외하고 실제 흰 카드들의 위치로 배율을 구한다.
+export type CardLayout = { right: number; scale: number; top: number; bottom: number }
+
+export function findCardLayout(data: Uint8ClampedArray, width: number, height: number): CardLayout | undefined {
+  const edges = new Uint16Array(height)
+  const votes = new Uint16Array(width + 1)
+  let right = 0
+  const maxGap = Math.round(width * 0.018)
+  for (let y = 0; y < height; y++) {
+    let best = 0, light = 0, last = -width
+    for (let x = Math.floor(width * 0.32); x < width; x++) {
+      const i = (y * width + x) * 4
+      if (data[i] < 230 || data[i + 1] < 230 || data[i + 2] < 230) continue
+      if (x - last > maxGap) light = 0
+      last = x
+      if (++light > best) {
+        best = light
+        edges[y] = x + 1
+      }
+    }
+    if (best < width * 0.145 || edges[y] < width * 0.56) edges[y] = 0
+    else if (++votes[edges[y]] > votes[right]) right = edges[y]
+  }
+  if (!right || votes[right] < height * 0.12) return
+  const bands: { top: number; bottom: number }[] = []
+  let start = -1
+  for (let y = 0; y <= height; y++) {
+    // 점수 오른쪽 아래의 둥근 모서리도 같은 카드에 포함한다.
+    if (y < height && Math.abs(edges[y] - right) <= width * 0.02) {
+      if (start < 0) start = y
+    } else if (start >= 0) {
+      if (y - start >= height * 0.015) bands.push({ top: start, bottom: y })
+      start = -1
+    }
+  }
+  const n = bands.length
+  if (n < 4 || n > 6) return
+  // 첫 행의 위, 마지막 행의 아래가 잘려도 나머지 경계로 간격을 잰다.
+  const pitch = ((bands[n - 1].top - bands[1].top) + (bands[n - 2].bottom - bands[0].bottom)) / (2 * (n - 2))
+  if (pitch < width * 0.032 || pitch > width * 0.085) return
+  for (let i = 1; i < n; i++) {
+    const gap = bands[i].top - bands[i - 1].bottom
+    if (gap <= 0 || gap > pitch * 0.21) return
+    if (i < n - 1 && Math.abs(bands[i].bottom - bands[i].top - pitch * 106 / 114) > pitch * 0.1) return
+  }
+  const top = bands[0].top, bottom = bands[n - 1].bottom
+  if (bottom - top < pitch * 4.2 || bottom - top > pitch * 5.1) return
+  return { right, scale: pitch / 114, top, bottom }
+}
+
+function locateBoard(probe: HTMLCanvasElement, source: HTMLCanvasElement): CardLayout | undefined {
+  const w = Math.min(source.width, 960)
+  const ratio = source.width / w
+  const h = Math.round(source.height / ratio)
+  if (probe.width !== w) probe.width = w
+  if (probe.height !== h) probe.height = h
+  const ctx = probe.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return
+  ctx.drawImage(source, 0, 0, w, h)
+  const board = findCardLayout(ctx.getImageData(0, 0, w, h).data, w, h)
+  if (!board) return
+  const { right, scale, top, bottom } = board
+  return { right: right * ratio, scale: scale * ratio, top: top * ratio, bottom: bottom * ratio }
+}
+
 export function createScrollSampler() {
+  const probe = document.createElement('canvas')
   const canvas = document.createElement('canvas')
   canvas.width = WIDTH
   canvas.height = HEIGHT
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('화면 분석을 시작할 수 없어요.')
   const track = createRowTracker()
-  return (source: HTMLVideoElement | HTMLCanvasElement, now: number, nearEnd = false) => {
+  return (source: HTMLVideoElement | HTMLCanvasElement, now: number, nearEnd = false,
+    readEarly?: (centers: number[], layout?: CardLayout) => boolean) => {
     const w = 'videoWidth' in source ? source.videoWidth : source.width
     const h = 'videoHeight' in source ? source.videoHeight : source.height
-    ctx.drawImage(source, w * 0.55, h * 0.22, w * 0.352, h * 0.508, 0, 0, WIDTH, HEIGHT)
+    const layout = 'videoWidth' in source ? undefined : locateBoard(probe, source)
+    const x = layout ? layout.right - 681 * layout.scale : w * 0.55
+    const y = layout ? (layout.top + layout.bottom) / 2 - 274 * layout.scale : h * 0.22
+    const sw = layout ? 676 * layout.scale : w * 0.352
+    const sh = layout ? 548 * layout.scale : h * 0.508
+    ctx.drawImage(source, x, y, sw, sh, 0, 0, WIDTH, HEIGHT)
     const data = ctx.getImageData(0, 0, WIDTH, HEIGHT).data
     const lines = rowCenters(data)
-    const frame = track(visibleRows(data, lines), now, nearEnd)
-    if (frame) return { ...frame, centers: lines.map(y => 0.22 + (y + 0.5) * 0.508 / HEIGHT) }
+    const centers = lines.map(line => (y + (line + 0.5) * sh / HEIGHT) / h)
+    const frame = track(visibleRows(data, lines), now, nearEnd,
+      readEarly && (() => readEarly(centers, layout)))
+    if (frame) return { ...frame, layout, centers }
   }
 }

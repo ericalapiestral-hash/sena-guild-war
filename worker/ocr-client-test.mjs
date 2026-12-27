@@ -1,11 +1,53 @@
 // node --test worker/ocr-client-test.mjs (Node 22.18 이상)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createRowTracker, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
-import { fastRows, parseDigits } from '../src/lib/fastRanking.ts'
-import { compareReadings, mergeReadings, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
+import { createRowTracker, findCardLayout, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
+import { fastRows, partialRows, parseDigits } from '../src/lib/fastRanking.ts'
+import { compareReadings, mergeReadings, mergeScreenRows, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
+
+test('한 줄이 흐리면 앞뒤에서 확실히 읽은 값만 남기고 누락한 순위와 점수를 지어내지 않는다', () => {
+  const lines = [15, 16, 17, 18, 19].map(rank => ({ rank, name: '멤버' + rank, score: 300 - rank }))
+  lines[2].name = undefined
+  assert.deepEqual(partialRows(lines).map(r => r.rank), [15,16,18,19])
+  lines[3].score = undefined
+  assert.deepEqual(partialRows(lines).map(r => r.rank), [15,16,19])
+  lines[1].rank = 12
+  assert.deepEqual(partialRows(lines), [])
+})
+
+test('겹친 화면의 같은 순위에 다른 이름이 오면 한 행에 두 후보를 표시하고, 다른 순위는 보존한다', () => {
+  const a = row('새벽별', 310, 17)
+  const b = row('새벽달', 312, 17)
+  const c = row('새벽달', 300, 18)
+  const result = mergeScreenRows([a], [b,c])
+  assert.equal(result.length, 2)
+  assert.ok(result[0].issue)
+  assert.equal(result[0].alternatives[0].matched, '새벽달')
+  assert.equal(result[1].rank, 18)
+  const unassigned = { ...b, matched: undefined }
+  assert.equal(mergeScreenRows([unassigned], [a])[0].matched, '새벽별')
+  assert.equal(mergeScreenRows([a], [row('새벽별', 311, 17)])[0].alternatives[0].score, 311)
+})
+
+test('창에 여백이 있어도 흰 카드의 오른쪽 끝과 간격을 찾고 하단 본인 행을 제외한다', () => {
+  const w = 960, h = 540
+  const data = new Uint8ClampedArray(w * h * 4)
+  const paint = (top, bottom, color) => {
+    for (let y = top; y < bottom; y++) data.fill(color, (y*w+440)*4, (y*w+760)*4)
+  }
+  assert.equal(findCardLayout(data, w, h), undefined)
+  paint(98, 402, 255)
+  assert.equal(findCardLayout(data, w, h), undefined)
+  data.fill(0)
+  for (let y = 136; y < 355; y += 46) paint(y, y+42, 255)
+  paint(366, 408, 49)
+  const layout = findCardLayout(data, w, h)
+  assert.ok(Math.abs(layout.right - 760) <= 1)
+  assert.ok(Math.abs(layout.scale * 114 - 46) <= 1)
+  assert.ok(layout.top >= 130 && layout.bottom < 366)
+})
 
 test('즉시 판독은 정상적인 세 자리 숫자 구분과 실제 0만 허용한다', () => {
   assert.equal(parseDigits('0'), 0)
@@ -195,6 +237,20 @@ test('마지막 한 줄은 화면이 멈추기 전에도 한 번만 전달한다
   assert.ok(track(view(26), 100, true))
   assert.ok(!track(view(26), 190, true))
   assert.ok(!track(view(26), 510))
+})
+
+test('앞 화면에 두 줄이 추가되면 확실한 기기 판독만 먼저 받고 AI 전송은 기존 간격을 지킨다', () => {
+  const track = createRowTracker()
+  const view = n => Array.from({ length: 5 }, (_, i) => {
+    const pixels = new Uint16Array(32)
+    pixels[n + i] = 800
+    return pixels
+  })
+  assert.ok(track(view(1), 0))
+  assert.ok(!track(view(3), 100, false, () => false))
+  assert.ok(track(view(3), 200, false, () => true))
+  assert.ok(!track(view(3), 300, false, () => true))
+  assert.ok(!track(view(4), 400, false, () => true))
 })
 
 test('점수 열은 밝은 표와 어두운 표 모두 감지하고 빈 창에서는 전송하지 않는다', () => {

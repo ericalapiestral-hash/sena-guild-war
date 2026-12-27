@@ -1,21 +1,32 @@
 import type { OcrRow } from './ocr'
-import { LAST_RANK } from './rankingScan.ts'
+import { LAST_RANK, type CardLayout } from './rankingScan.ts'
 
 // 게임의 공성전 목록 전용. 모호한 글자나 다른 레이아웃은 기존 AI 판독에 넘긴다.
 type ReadLine = { rank?: number; name?: string; score?: number }
+export type FastReading = { rows: OcrRow[]; complete: boolean }
 export function fastRows(lines: ReadLine[]): OcrRow[] | undefined {
-  if (lines.length < 3 || lines.length > 5) return
+  const rows = partialRows(lines)
+  if (rows.length && rows.length === lines.length) return rows
+}
+
+// 순위와 행 간격이 일치해야 다른 줄을 보완할 근거가 된다. 빈 줄은 추측하지 않는다.
+export function partialRows(lines: ReadLine[]): OcrRow[] {
+  if (lines.length < 3 || lines.length > 5) return []
   const out: OcrRow[] = []
-  for (const { rank, name, score } of lines) {
-    if (!name || !rank || rank < 1 || rank > LAST_RANK || !Number.isInteger(rank)
-      || score === undefined || !Number.isSafeInteger(score) || score < 0) return
-    if (out.some(row => row.matched === name)) return
+  let offset: number | undefined
+  for (const [i, { rank, name, score }] of lines.entries()) {
+    if (!rank) continue
+    if (rank < 1 || rank > LAST_RANK || !Number.isInteger(rank)) return []
+    offset ??= rank - i
+    if (offset !== rank - i) return []
+    if (!name || score === undefined || !Number.isSafeInteger(score) || score < 0) continue
+    if (out.some(row => row.matched === name)) return []
     const prev = out[out.length - 1]
-    if (prev && (prev.rank! + 1 !== rank || prev.score! < score)) return
+    if (prev && prev.score! < score) return []
     out.push({ rank, matched: name, readName: name, score, confidence: 1,
       raw: `${rank}위 · ${name}   ${score.toLocaleString()}` })
   }
-  return out
+  return out.length >= 2 ? out : []
 }
 
 export function parseDigits(s: string) {
@@ -27,7 +38,7 @@ type Mask = { width: number; height: number; ink: Uint8Array }
 type Shape = { ratio: number; cells: Float32Array; top: number; height: number }
 type Sample = Shape & { label: string }
 
-function mask(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, white = false): Mask {
+function mask(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, white = false, threshold = 142): Mask {
   const { data } = ctx.getImageData(x, y, width, height)
   const ink = new Uint8Array(width * height)
   for (let i = 0; i < ink.length; i++) {
@@ -40,7 +51,7 @@ function mask(ctx: CanvasRenderingContext2D, x: number, y: number, width: number
     const r = data[p], g = data[p + 1], b = data[p + 2]
     // 금·은·동 배경의 장식과 닉네임 밑의 보라색 길드명 제외
     ink[i] = white ? Number(Math.min(r, g, b) > 194 && Math.max(r, g, b) - Math.min(r, g, b) < 20)
-      : Number(Math.max(r, g, b) < 142)
+      : Number(Math.max(r, g, b) < threshold)
   }
   return { width, height, ink }
 }
@@ -59,7 +70,7 @@ function shape({ width, height, ink }: Mask, columns: number, from = 0, to = wid
     }
   }
   const w = r - l + 1, h = b - t + 1
-  if (h < 5 || w < 2) return
+  if (h < 3 || w < 2) return
   const cells = new Float32Array(columns * 16)
   // 선 하나가 셀 경계에 걸려도 급격히 달라지지 않도록 인접한 네 칸으로 분배한다.
   for (let y = t; y <= b; y++) {
@@ -149,36 +160,48 @@ export function createFastRanking(roster: string[], width: number) {
   canvas.height = 80
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('글꼴 대조를 시작할 수 없어요.')
-  const fonts = ['32px Arial', 'bold 32px Arial', '32px sans-serif', 'bold 32px sans-serif', '500 32px "Pretendard Variable", sans-serif']
+  const fonts = ['32px Arial', 'bold 32px Arial', '32px sans-serif', 'bold 32px sans-serif',
+    '500 32px "Pretendard Variable", sans-serif', '500 32px "Noto Sans CJK KR", sans-serif']
   const scaled = (sizes: number[]) => sizes.flatMap(size => fonts.map(font =>
     font.replace('32px', size * width / 1920 + 'px')))
-  const digits = samples(ctx, Array.from('0123456789'), scaled([32, 35]), 14)
+  const digits = samples(ctx, Array.from('0123456789'), scaled([32, 34, 36]), 14)
   const ranks = samples(ctx, Array.from({ length: LAST_RANK }, (_, i) => String(i + 1)), scaled([40, 48, 55]), 24)
   const size = 28 * width / 1920
   const names = samples(ctx, [...new Set(roster)], [
     `bold ${size}px sans-serif`, 'bold 29px sans-serif', `bold ${size}px "Malgun Gothic", sans-serif`,
     '700 30px "Pretendard Variable", sans-serif', `bold ${size}px "Noto Sans KR", sans-serif`,
   ], 48)
-  return (frame: HTMLCanvasElement, centers: number[], known: OcrRow[] = []) => {
-    const scale = frame.width / 1920
-    if (scale < 0.47 || Math.abs(frame.height / scale - 1080) > 85) return
+  return (frame: HTMLCanvasElement, centers: number[], known: OcrRow[] = [], layout?: CardLayout): FastReading | undefined => {
+    const scale = layout?.scale ?? frame.width / 1920
+    const left = layout ? layout.right - 1737 * scale : 0
+    if (scale < 0.46 || (!layout && Math.abs(frame.height / scale - 1080) > 85)) return
     const src = frame.getContext('2d')
     if (!src) return
     // 1920×1080 공성전 기준 가로 위치. 세로 위치는 스크롤에 따라 매 프레임 새로 검출한다.
     const lines = centers.map(y => {
-      const area = (x: number, dy: number, w: number, h: number, white = false) =>
-        mask(src, Math.round(x * scale), Math.round(y * frame.height + dy * scale),
-          Math.round(w * scale), Math.round(h * scale), white)
+      const area = (x: number, dy: number, w: number, h: number, white = false, threshold = 142) =>
+        mask(src, Math.round(left + x * scale), Math.round(y * frame.height + dy * scale),
+          Math.round(w * scale), Math.round(h * scale), white, threshold)
+      // 작은 글자의 붙은 획과 흐린 획을 서로 다른 밝기에서 읽고, 값이 갈리면 AI로 보낸다.
+      const scores = new Set<number>()
+      for (const threshold of [142, 110, 175]) {
+        const value = scoreOf(area(1444, -22, 284, 44, false, threshold), digits)
+        if (value !== undefined) scores.add(value)
+      }
       return {
         rank: Number(identify(shape(area(814, -28, 111, 56, true), 24), ranks, 0.76, 0.02)),
         name: identify(shape(area(1058, -42, 375, 44), 48), names, 0.72, 0.04),
-        score: scoreOf(area(1444, -22, 284, 44), digits),
+        score: scores.size === 1 ? [...scores][0] : undefined,
       }
     })
     // 맨 위 닉네임이 잘려도 이미 같은 순위와 점수를 읽었다면 그 한 줄만 제외한다.
     const top = lines[0]
     if (top && centers[0] < 0.27 && !top.name && top.rank && top.score !== undefined
       && known.some(r => r.rank === top.rank && r.score === top.score)) lines.shift()
-    return fastRows(lines)
+    const rows = partialRows(lines)
+    const conflict = rows.some(r => known.some(k =>
+      (k.rank === r.rank && (k.matched !== r.matched || k.score !== r.score))
+      || (k.matched === r.matched && k.rank !== undefined && k.rank !== r.rank)))
+    return { rows, complete: !conflict && rows.length === lines.length && rows.length > 0 }
   }
 }

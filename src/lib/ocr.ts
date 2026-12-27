@@ -683,6 +683,28 @@ export function mergeReadings(previous: OcrRow[], added: OcrRow[]): OcrRow[] {
   return result.sort((a, b) => (b.score ?? -1) - (a.score ?? -1))
 }
 
+// 같은 순위표를 스크롤하면서 수집한 값만 비교한다. 같은 한 줄을 다른 이름으로
+// 읽어도 인원과 총점은 늘리지 않는다. 한 화면에 실제로 나온 공동 순위는 유지한다.
+export function mergeScreenRows(previous: OcrRow[], added: OcrRow[]): OcrRow[] {
+  const result = [...previous]
+  for (const row of added) {
+    const index = row.rank && added.filter(r => r.rank === row.rank).length === 1
+      && previous.filter(r => r.rank === row.rank).length === 1
+      ? result.findIndex(r => r.rank === row.rank) : -1
+    if (index < 0) {
+      const match = result.findIndex(r => (!r.rank || !row.rank || r.rank === row.rank)
+        && (row.matched ? row.matched === r.matched : sameReading(r, row)))
+      if (match < 0) result.push(row)
+      else result[match] = combine(result[match], row)
+      continue
+    }
+    const old = result[index]
+    const preferNew = !old.reviewed && !!row.matched && (!old.matched || row.confidence > old.confidence)
+    result[index] = preferNew ? combine(row, old) : combine(old, row)
+  }
+  return result.sort((a, b) => (b.score ?? -1) - (a.score ?? -1))
+}
+
 /** 화면상의 순위와 수치가 반대로 가는 이웃 행은 한 자리 누락 가능성이 있어 같이 확인한다. */
 export function rankWarnings(rows: OcrRow[]): Set<OcrRow> {
   const ordered = rows.filter(r => r.matched && r.rank && r.score !== undefined)

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Modal } from './Modal'
 import { ScoreScreenCapture } from './ScoreScreenCapture'
-import { matchName, MAX_PARALLEL_READS, mergeReadings, rankWarnings, readImage, OcrBatch, type OcrRow, type OcrSource } from '../lib/ocr'
+import { matchName, MAX_PARALLEL_READS, mergeReadings, mergeScreenRows, rankWarnings, readImage, OcrBatch, type OcrRow, type OcrSource } from '../lib/ocr'
 
 const sourceNames: Record<OcrSource, string> = {
   dual: 'AI 교차 판독',
@@ -91,14 +91,19 @@ export function ScoreImport({
   const extras = extraNames ?? []
   const candidates = extras.length ? [...roster, ...extras] : roster
 
-  function recordCapture(file: Blob, result: Awaited<ReturnType<typeof readImage>>) {
+  function recordCapture(file: Blob, result: Awaited<ReturnType<typeof readImage>>, replace = -1) {
     const first = result.rows[0]
     const last = result.rows[result.rows.length - 1]
     const label = first.rank && last.rank ? `${first.rank}~${last.rank}위`
       : [first.readName, last.readName].filter(Boolean).join(' ~ ')
     setSelected(undefined)
-    setCaptures(prev => [...prev, { file, label, text: result.text }])
-    setSources(prev => [...prev, result.source])
+    if (replace < 0) {
+      setCaptures(prev => [...prev, { file, label, text: result.text }])
+      setSources(prev => [...prev, result.source])
+    } else {
+      setCaptures(prev => prev.map((c, i) => i === replace ? { ...c, text: c.text + '\n\n재검사\n' + result.text } : c))
+      setSources(prev => prev.map((source, i) => i === replace ? result.source : source))
+    }
     if (result.guildScores?.length) {
       setGuildScores(prev => [...new Set([...prev, ...result.guildScores!])])
     }
@@ -114,7 +119,7 @@ export function ScoreImport({
   }
 
   // 원본은 한 장씩 준비하고 서버 판독은 겹쳐 진행한다. 비교·미리보기 순서는 파일 선택 순서를 따른다.
-  async function runMany(files: Blob[]) {
+  async function runMany(files: Blob[], recheck = false) {
     if (running.current || scanning) return
     const images = files.filter(file => file.type.startsWith('image/'))
     if (!images.length) return
@@ -176,8 +181,9 @@ export function ScoreImport({
       await Promise.all(active)
       if (signal.aborted) return
       results.forEach((result, i) => {
-        recordCapture(images[i], result)
-        setRows(prev => mergeReadings(prev ?? [], result.rows))
+        recordCapture(images[i], result, recheck ? captures.findIndex(c => c.file === images[i]) : -1)
+        const merge = recheck ? mergeScreenRows : mergeReadings
+        setRows(prev => merge(prev ?? [], result.rows))
       })
       if (failures.length) {
         failures.sort((a, b) => a - b)
@@ -233,6 +239,7 @@ export function ScoreImport({
   // 칸이 둘 이상일 때만 어디에 넣는지 밝힌다 (공성전은 칸이 하나라 군더더기)
   const targetLabel = targets && targets.length > 1 ? targets.find((t) => t.key === target)?.label : undefined
   const hasRows = (rows?.length ?? 0) > 0
+  const unchecked = captures.filter((_, i) => sources[i] === 'instant')
 
   return (
     <Modal
@@ -360,6 +367,15 @@ export function ScoreImport({
               </div>
             )}
             {guildScores.length > 1 && <div className="ocr-mismatch">길드 점수가 서로 달라요 · {guildScores.map(v => v.toLocaleString()).join(' / ')}</div>}
+            {unchecked.length > 0 && (total !== expected || pending + unassigned > 0) && (
+              <div className="row between">
+                <button className="small" type="button" disabled={busy}
+                  onClick={() => void runMany(unchecked.map(c => c.file), true)}>
+                  기기 판독 {unchecked.length}장 AI로 재검사
+                </button>
+                <span className="muted">선택 시 서버 전송 · 최대 {unchecked.length * (verify ? 2 : 1)}회</span>
+              </div>
+            )}
             {usable.length > applicable.length && (
               <div className="muted">외부 처리한 {usable.length - applicable.length}명은 검산에만 포함하고 기존 기록은 유지합니다.</div>
             )}
