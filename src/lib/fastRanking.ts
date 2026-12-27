@@ -3,7 +3,7 @@ import { LAST_RANK, scanCanvas, type CardLayout, type ScanCanvas } from './ranki
 
 // 게임의 공성전 목록 전용. 모호한 글자나 다른 레이아웃은 기존 AI 판독에 넘긴다.
 type ReadLine = { rank?: number; name?: string; score?: number }
-export type FastReading = { rows: OcrRow[]; complete: boolean }
+export type FastReading = { rows: OcrRow[]; complete: boolean; guildScore?: number }
 export function fastRows(lines: ReadLine[]): OcrRow[] | undefined {
   const rows = partialRows(lines)
   if (rows.length && rows.length === lines.length) return rows
@@ -54,7 +54,7 @@ function mask({ data, width, height }: ImageData, white = false, threshold = 142
     const p = i * 4
     const r = data[p], g = data[p + 1], b = data[p + 2]
     // 금·은·동 배경의 장식과 닉네임 밑의 보라색 길드명 제외
-    ink[i] = white ? Number(Math.min(r, g, b) > 194 && Math.max(r, g, b) - Math.min(r, g, b) < 20)
+    ink[i] = white ? Number(Math.min(r, g, b) > threshold && Math.max(r, g, b) - Math.min(r, g, b) < 20)
       : Number(Math.max(r, g, b) < threshold)
   }
   return { width, height, ink }
@@ -118,6 +118,7 @@ function identify(input: Shape | undefined, samples: Sample[], min: number, marg
 
 function samples(ctx: Context, labels: string[], fonts: string[], columns: number) {
   const result: Sample[] = []
+  const byLabel = new Map<string, Shape[]>()
   for (const font of fonts) {
     ctx.font = font
     for (const label of labels) {
@@ -129,13 +130,37 @@ function samples(ctx: Context, labels: string[], fonts: string[], columns: numbe
       ctx.fillStyle = 'black'
       ctx.fillText(label, 8, 60)
       const s = shape(mask(ctx.getImageData(0, 0, w, 80)), columns)
-      if (s) result.push({ label, ...s })
+      if (!s) continue
+      // 여러 글꼴 이름이 같은 기본 글꼴로 대체되는 기기에서는 똑같은 획을
+      // 매 프레임마다 중복 비교하지 않는다.
+      const variants = byLabel.get(label) ?? []
+      if (variants.some(v => v.ratio === s.ratio && v.cells.every((n, i) => n === s.cells[i]))) continue
+      variants.push(s)
+      byLabel.set(label, variants)
+      result.push({ label, ...s })
     }
   }
   return result
 }
 
-function scoreOf(line: Mask, digits: Sample[]) {
+// 닉네임은 왼쪽 정렬이다. 이름 뒤의 넓은 공백을 지나 나타나는 커서와
+// 그 그림자까지 글자로 압축하면 매번 포인터가 있는 줄 하나가 사라진다.
+export function nameEnd({ ink, width, height }: Mask) {
+  let last = -1
+  for (let x = 0; x < width; x++) {
+    if (last >= 0 && x - last > height * 0.72) return last + 1
+    for (let y = 0; y < height; y++) {
+      if (ink[y * width + x]) {
+        last = x
+        break
+      }
+    }
+  }
+  return width
+}
+
+// 숫자 사이의 빈 열이 압축 과정에서 사라져도 각 자리를 따로 검증한다.
+export function readDigits(line: Mask, read: (part: Shape) => string | undefined) {
   const { ink, width, height } = line
   let start = -1, text = ''
   for (let x = 0; x <= width; x++) {
@@ -148,13 +173,55 @@ function scoreOf(line: Mask, digits: Sample[]) {
     if (glyph.top >= height / 2 && x - start <= height * 0.22) text += ','
     else {
       if (glyph.height < height * 0.4) return
-      const digit = identify(glyph, digits, 0.77, 0.022)
-      if (!digit) return
-      text += digit
+      // 보통 한 자리의 폭은 높이의 0.7배 안팎이고, 쉼표 사이에는 최대 세 자리다.
+      const parts = glyph.ratio < 1.12 ? 1 : Math.round(glyph.ratio / 0.74)
+      if (parts > 3) return
+      const edge = (i: number) => start + Math.round((x - start) * i / parts)
+      for (let i = 0; i < parts; i++) {
+        const part = parts === 1 ? glyph : shape(line, 14, edge(i), edge(i + 1))
+        if (!part || part.height < glyph.height * 0.85) return
+        const digit = read(part)
+        if (!digit) return
+        text += digit
+      }
     }
     start = -1
   }
   return parseDigits(text)
+}
+
+// 기기 기본 글꼴의 6·9는 끝이 휘어 있다. 게임처럼 끝이 대각선인
+// 형태도 원과 직선으로 그려서 대조한다. 한 모양을 반 바퀴 돌리면 9가 된다.
+function addDiagonalDigits(ctx: Context, digits: Sample[], ranks: Sample[]) {
+  for (const label of ['6', '9']) {
+    ctx.save()
+    ctx.fillStyle = 'white'
+    ctx.fillRect(0, 0, 40, 40)
+    ctx.translate(20, 20)
+    if (label === '9') ctx.rotate(Math.PI)
+    ctx.lineWidth = 3.6
+    ctx.beginPath()
+    ctx.arc(0, 5, 6.6, 0, 2 * Math.PI)
+    ctx.moveTo(-5.7, 1.6)
+    ctx.lineTo(4.2, -12.6)
+    ctx.stroke()
+    ctx.restore()
+    const line = mask(ctx.getImageData(0, 0, 40, 40))
+    digits.push({ label, ...shape(line, 14)! })
+    ranks.push({ label, ...shape(line, 24)! })
+  }
+}
+
+// 밝기에 따라 못 읽는 경우는 허용하되, 서로 다른 값이 나오면 AI로 넘긴다.
+export function consistentRead<T>(thresholds: number[], read: (threshold: number) => T | undefined) {
+  let result: T | undefined
+  for (const threshold of thresholds) {
+    const value = read(threshold)
+    if (value === undefined) continue
+    if (result !== undefined && value !== result) return
+    result = value
+  }
+  return result
 }
 
 // 명단을 현재 기기의 글꼴로 한 번만 그린다. 순위·점수는 명단과 독립적으로 읽는다.
@@ -166,37 +233,59 @@ export function createFastRanking(roster: string[], width: number) {
   if (!ctx) throw new Error('글꼴 대조를 시작할 수 없어요.')
   const fonts = ['32px Arial', 'bold 32px Arial', '32px sans-serif', 'bold 32px sans-serif',
     '500 32px "Pretendard Variable", sans-serif', '500 32px "Noto Sans CJK KR", sans-serif']
+  const zoom = width < 1152 ? 2 : 1
   const scaled = (sizes: number[]) => sizes.flatMap(size => fonts.map(font =>
-    font.replace('32px', size * width / 1920 + 'px')))
+    font.replace('32px', size * width * zoom / 1920 + 'px')))
   const digits = samples(ctx, Array.from('0123456789'), scaled([32, 34, 36]), 14)
   const ranks = samples(ctx, Array.from({ length: LAST_RANK }, (_, i) => String(i + 1)), scaled([40, 48, 55]), 24)
+  addDiagonalDigits(ctx, digits, ranks)
+  const readDigit = (part: Shape) => identify(part, digits, 0.77, 0.022)
   const size = 28 * width / 1920
   const names = samples(ctx, [...new Set(roster)], [
     `bold ${size}px sans-serif`, 'bold 29px sans-serif', `bold ${size}px "Malgun Gothic", sans-serif`,
+    'bold 31px "Noto Sans CJK KR", sans-serif', 'bold 32px "Malgun Gothic", sans-serif',
     '700 30px "Pretendard Variable", sans-serif', `bold ${size}px "Noto Sans KR", sans-serif`,
   ], 48)
-  return (frame: ScanCanvas, centers: number[], known: OcrRow[] = [], layout?: CardLayout): FastReading | undefined => {
+  return (frame: ScanCanvas, centers: number[], known: OcrRow[] = [],
+    layout?: CardLayout, first = false): FastReading | undefined => {
     const scale = layout?.scale ?? frame.width / 1920
     const left = layout ? layout.right - 1737 * scale : 0
-    if (scale < 0.46 || (!layout && Math.abs(frame.height / scale - 1080) > 85)) return
-    const src = frame.getContext('2d')
+    if (!centers.length || scale < 0.46 || (!layout && Math.abs(frame.height / scale - 1080) > 85)) return
+    // 작은 창의 10여 픽셀짜리 숫자는 획을 이진화하기 전에 두 배로 보간한다.
+    // 글꼴 표본을 만든 캔버스를 재사용하고 순위표 부분만 확대한다.
+    const x0 = zoom === 1 ? 0 : Math.floor(left + 800 * scale)
+    const y0 = zoom === 1 ? 0 : Math.floor(centers[0] * frame.height - 56 * scale)
+    if (zoom !== 1) {
+      const w = Math.ceil(940 * scale)
+      const h = Math.ceil((centers[centers.length - 1] - centers[0]) * frame.height + 112 * scale)
+      if (canvas.width !== w * zoom) canvas.width = w * zoom
+      if (canvas.height !== h * zoom) canvas.height = h * zoom
+      ctx.drawImage(frame, x0, y0, w, h, 0, 0, canvas.width, canvas.height)
+    }
+    const src = zoom === 1 ? frame.getContext('2d') : ctx
     if (!src) return
     // 1920×1080 공성전 기준 가로 위치. 세로 위치는 스크롤에 따라 매 프레임 새로 검출한다.
     const lines = centers.map(y => {
       const area = (x: number, dy: number, w: number, h: number) =>
-        src.getImageData(Math.round(left + x * scale), Math.round(y * frame.height + dy * scale),
-          Math.round(w * scale), Math.round(h * scale))
-      // 작은 글자의 붙은 획과 흐린 획을 서로 다른 밝기에서 읽고, 값이 갈리면 AI로 보낸다.
-      const scores = new Set<number>()
+        src.getImageData(Math.round((left + x * scale - x0) * zoom), Math.round((y * frame.height + dy * scale - y0) * zoom),
+          Math.round(w * scale * zoom), Math.round(h * scale * zoom))
       const score = area(1444, -22, 284, 44)
-      for (const threshold of [142, 110, 175]) {
-        const value = scoreOf(mask(score, false, threshold), digits)
-        if (value !== undefined) scores.add(value)
-      }
+      const name = area(1059, -42, 374, 44)
+      const rank = area(814, -28, 111, 56)
       return {
-        rank: Number(identify(shape(mask(area(814, -28, 111, 56), true), 24), ranks, 0.76, 0.02)),
-        name: identify(shape(mask(area(1058, -42, 375, 44)), 48), names, 0.72, 0.04),
-        score: scores.size === 1 ? [...scores][0] : undefined,
+        // 밝은 훈장 장식은 제외하고, 두 자리 순위는 글자별 대조로 보완한다.
+        rank: consistentRead([194, 204, 222, 230], threshold => {
+          const line = mask(rank, true, threshold)
+          const full = identify(shape(line, 24), ranks, 0.76, 0.02)
+          if (full) return Number(full)
+          const value = readDigits(line, readDigit)
+          if (value && value >= 10 && value <= LAST_RANK) return value
+        }),
+        name: consistentRead([142, 110, 175], threshold => {
+          const line = mask(name, false, threshold)
+          return identify(shape(line, 48, 0, nameEnd(line)), names, 0.72, 0.04)
+        }),
+        score: consistentRead([142, 110, 175], threshold => readDigits(mask(score, false, threshold), readDigit)),
       }
     })
     // 맨 위 닉네임이 잘려도 이미 같은 순위와 점수를 읽었다면 그 한 줄만 제외한다.
@@ -207,6 +296,17 @@ export function createFastRanking(roster: string[], width: number) {
     const conflict = rows.some(r => known.some(k =>
       (k.rank === r.rank && (k.matched !== r.matched || k.score !== r.score))
       || (k.matched === r.matched && k.rank !== undefined && k.rank !== r.rank)))
-    return { rows, complete: !conflict && rows.length === lines.length && rows.length > 0 }
+    const complete = !conflict && rows.length === lines.length && rows.length > 0
+    // 첫 장만 왼쪽 길드 점수도 독립적으로 읽는다. 밝기가 다른 두 마스크에서
+    // 모두 같은 수치가 나온 경우에만 30명의 합계를 대조하는 데 쓴다.
+    let guildScore: number | undefined
+    if (first && layout && complete && zoom === 1 && left + 436 * scale >= 0) {
+      const middle = (layout.top + layout.bottom) / 2
+      const panel = src.getImageData(Math.round(left + 436 * scale), Math.round(middle + 208 * scale),
+        Math.round(183 * scale), Math.round(43 * scale))
+      const a = readDigits(mask(panel, true, 194), readDigit)
+      if (a && a === readDigits(mask(panel, true, 215), readDigit)) guildScore = a
+    }
+    return { rows, complete, guildScore }
   }
 }

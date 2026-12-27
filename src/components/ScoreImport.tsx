@@ -293,7 +293,10 @@ export function ScoreImport({
       <ScoreScreenCapture busy={busy} rows={all} onRead={readScreen} onRows={setRows}
         instant={metric === '점수' ? {
           roster: candidates,
-          record: (file, rows) => recordCapture(file, { rows, source: 'instant', text: rows.map(r => r.raw).join('\n') }),
+          record: (file, rows, guildScore) => recordCapture(file, {
+            rows, source: 'instant', text: rows.map(r => r.raw).join('\n'),
+            guildScores: guildScore === undefined ? [] : [guildScore],
+          }),
         } : undefined}
         onActive={active => {
           setScanning(active)

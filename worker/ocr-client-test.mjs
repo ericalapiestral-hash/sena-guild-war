@@ -1,13 +1,62 @@
 // node --test worker/ocr-client-test.mjs (Node 22.18 이상)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createRowTracker, findCardLayout, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
-import { fastRows, partialRows, parseDigits } from '../src/lib/fastRanking.ts'
+import { createRowTracker, findCardLayout, matchesGuildScore, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
+import { consistentRead, fastRows, nameEnd, partialRows, parseDigits, readDigits } from '../src/lib/fastRanking.ts'
 import { createRowEvidence, frameState } from '../src/lib/rankingFrames.ts'
 import { startRankingFeed } from '../src/lib/rankingFeed.ts'
 import { compareReadings, mergeReadings, mergeScreenRows, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
+
+test('서버가 늦어도 30명 전원의 순위·명단·점수 순서와 별도로 읽은 길드 합계까지 일치해야 한다', () => {
+  const rows = Array.from({ length: 30 }, (_, i) => row('길드원' + i, 1000 - i, i + 1))
+  const total = rows.reduce((sum, r) => sum + r.score, 0)
+  assert.equal(matchesGuildScore([...rows].reverse(), total), true)
+  assert.equal(matchesGuildScore(rows, total + 1), false)
+  assert.equal(matchesGuildScore(rows.slice(1), total - 1000), false)
+  for (const patch of [{ matched: '길드원1' }, { matched: undefined }, { rank: 2 }, { rank: undefined },
+    { ambiguous: true }, { confidence: 0.9 }, { issue: '판독값이 달라요' }]) {
+    assert.equal(matchesGuildScore([{ ...rows[0], ...patch }, ...rows.slice(1)], total), false)
+  }
+  assert.equal(matchesGuildScore([{ ...rows[0], score: 999 }, { ...rows[1], score: 1000 }, ...rows.slice(2)], total), false)
+})
+
+test('닉네임 사이의 짧은 간격은 남기고 멀리 떨어진 커서 그림자만 제외한다', () => {
+  const width = 185, height = 22
+  const ink = new Uint8Array(width * height)
+  for (let y = 3; y < 17; y++) {
+    for (const x of [2, 9, 15, 26, 36, 150]) ink[y * width + x] = 1
+  }
+  assert.equal(nameEnd({ ink, width, height }), 37)
+})
+
+test('점수 끝의 두 숫자가 한 열에서 붙어도 개별 획과 쉼표를 모두 확인한다', () => {
+  const width = 48, height = 18
+  const ink = new Uint8Array(width * height)
+  const box = (x, y, w, h) => {
+    for (let i = y; i < y + h; i++) for (let j = x; j < x + w; j++) {
+      if (i === y || i === y + h - 1 || j === x || j === x + w - 1) ink[i * width + j] = 1
+    }
+  }
+  box(1, 2, 7, 12)
+  box(10, 12, 2, 4)
+  box(14, 2, 7, 12)
+  box(24, 2, 9, 12)
+  box(33, 2, 9, 12)
+  const mask = { width, height, ink }
+  assert.equal(readDigits(mask, part => part.ratio < 0.65 ? '1' : '0'), 1100)
+  assert.equal(readDigits(mask, part => part.ratio < 0.65 ? '1' : undefined), undefined)
+  for (let y = 12; y < 16; y++) ink.fill(0, y * width + 10, y * width + 12)
+  assert.equal(readDigits(mask, () => '1'), undefined)
+})
+
+test('은색 배경에서 한 밝기로만 보이는 획은 허용하고 서로 다른 판독값은 보류한다', () => {
+  assert.equal(consistentRead([194, 222], light => light > 210 ? 2 : undefined), 2)
+  assert.equal(consistentRead([142, 110, 175], light => light > 150 ? 9 : 6), undefined)
+  assert.equal(consistentRead([142, 110, 175], () => 0), 0)
+  assert.equal(consistentRead([142, 110, 175], () => undefined), undefined)
+})
 
 test('다른 위치에서 같은 닉네임과 점수를 다시 읽은 경우에만 중간 프레임에서 누락을 보완한다', () => {
   const confirm = createRowEvidence()
@@ -136,6 +185,9 @@ test('창에 여백이 있어도 흰 카드의 오른쪽 끝과 간격을 찾고
   assert.ok(Math.abs(layout.right - 760) <= 1)
   assert.ok(Math.abs(layout.scale * 114 - 46) <= 1)
   assert.ok(layout.top >= 130 && layout.bottom < 366)
+  // 카드 한가운데 커서가 있어도 가로 구분선으로 해석하면 안 된다.
+  for (let y = 240; y < 257; y++) data.fill(0, (y*w+610)*4, (y*w+639)*4)
+  assert.deepEqual(findCardLayout(data, w, h), layout)
 })
 
 test('즉시 판독은 정상적인 세 자리 숫자 구분과 실제 0만 허용한다', () => {

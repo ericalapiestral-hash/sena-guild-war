@@ -2,6 +2,22 @@ import type { OcrRow } from './ocr'
 
 export const LAST_RANK = 30
 
+// 첫 화면의 AI 대조를 기다리지 않아도 되는 조건. 빠진 순위나 중복,
+// 미확정 닉네임, 점수 역전이 있으면 총합만 같아도 완료하지 않는다.
+export function matchesGuildScore(rows: OcrRow[], total: number) {
+  if (rows.length !== LAST_RANK || new Set(rows.map(r => r.matched)).size !== LAST_RANK) return false
+  const ordered = [...rows].sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
+  let sum = 0
+  let last = Infinity
+  for (const [i, row] of ordered.entries()) {
+    if (row.rank !== i + 1 || !row.matched || row.issue || row.ambiguous || row.confidence !== 1 ||
+      row.score === undefined || !Number.isSafeInteger(row.score) || row.score < 0 || row.score > last) return false
+    sum += row.score
+    last = row.score
+  }
+  return Number.isSafeInteger(sum) && sum === total
+}
+
 export type ScanCanvas = HTMLCanvasElement | OffscreenCanvas
 export function scanCanvas(): ScanCanvas {
   return typeof document === 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas')
@@ -153,7 +169,9 @@ export function findCardLayout(data: Uint8ClampedArray, width: number, height: n
   const edges = new Uint16Array(height)
   const votes = new Uint16Array(width + 1)
   let right = 0
-  const maxGap = Math.round(width * 0.018)
+  // 포인터와 글자가 나란히 있으면 흰 바탕이 길게 끊긴다. 카드 사이의
+  // 가로 구분선은 그대로 두고 한 줄 안의 작은 장애물만 건너뛴다.
+  const maxGap = Math.round(width * 0.04)
   for (let y = 0; y < height; y++) {
     let best = 0, light = 0, last = -width
     for (let x = Math.floor(width * 0.32); x < width; x++) {
@@ -230,7 +248,14 @@ export function createScrollSampler() {
     const sh = layout ? 548 * layout.scale : h * 0.508
     ctx.drawImage(source, x, y, sw, sh, 0, 0, WIDTH, HEIGHT)
     const data = ctx.getImageData(0, 0, WIDTH, HEIGHT).data
-    const lines = rowCenters(data)
+    // 점수의 일부만 보일 때 이미 본 줄로 표시하면, 바로 다음 프레임에서
+    // 글자가 온전히 보여도 놓친다. 실제 카드 끝을 기준으로 여유를 둔다.
+    const lines = rowCenters(data).filter(line => !layout ||
+      y + (line + 0.5) * sh / HEIGHT <= layout.bottom - 21 * layout.scale)
+    if (lines.length < 3) {
+      track([], now)
+      return
+    }
     const centers = lines.map(line => (y + (line + 0.5) * sh / HEIGHT) / h)
     const frame = track(visibleRows(data, lines), now, nearEnd,
       readEarly && (() => readEarly(centers, layout)))

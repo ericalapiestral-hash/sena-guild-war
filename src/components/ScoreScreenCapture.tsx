@@ -1,18 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { MAX_PARALLEL_READS, mergeScreenRows, OcrBatch, type OcrRow } from '../lib/ocr'
-import { LAST_RANK, scanProgress, type CardLayout } from '../lib/rankingScan'
+import { LAST_RANK, matchesGuildScore, scanProgress, type CardLayout } from '../lib/rankingScan'
 import { encodeFrame, frameState } from '../lib/rankingFrames'
 import { startRankingFeed } from '../lib/rankingFeed'
 
 type ReadFrame = (file: Blob, signal: AbortSignal, batch: OcrBatch) => Promise<OcrRow[]>
 type Pending = { count: number; ranks: Set<number> }
 
-type Instant = { roster: string[]; record: (file: Blob, rows: OcrRow[]) => void }
+type Instant = { roster: string[]; record: (file: Blob, rows: OcrRow[], guildScore?: number) => void }
 type Capture = {
   file: Blob
   count: number
   release: () => void
   local?: OcrRow[]
+  guildScore?: number
   layout?: CardLayout
   retry?: boolean
 }
@@ -60,6 +61,18 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
   function accept(added: OcrRow[]) {
     hint('')
     merged = mergeScreenRows(merged, added)
+    // 첫 장의 응답만 늦는 경우, 기기에서 따로 읽은 길드 점수와 30명 전원이
+    // 일치하면 공유를 끝낸다. 합계가 다르거나 불확실한 화면은 계속 기다린다.
+    if (instant && !queue.length && active.size === 1 && merged.length < LAST_RANK) {
+      const [first] = active
+      if (first.local && first.guildScore !== undefined && merged.length + first.local.length >= LAST_RANK) {
+        const combined = mergeScreenRows(merged, first.local)
+        if (matchesGuildScore(combined, first.guildScore)) {
+          instant.record(first.file, first.local, first.guildScore)
+          merged = combined
+        }
+      }
+    }
     onRows(merged)
     state = frameState(merged)
     const { complete } = scanProgress(merged)
@@ -78,7 +91,7 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
         if (signal.aborted) return
         // 한 줄 때문에 AI로 넘어간 장도 나머지 줄의 기기 판독은 버리지 않는다.
         const added = item.local?.length ? mergeScreenRows(server, item.local) : server
-        if (!server.length && added.length) instant?.record(item.file, added)
+        if (!server.length && added.length) instant?.record(item.file, added, item.guildScore)
         if (added.length) {
           accept(added)
           if (signal.aborted) return
@@ -110,7 +123,7 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
   startRankingFeed(video, {
     signal, roster: instant?.roster, state: () => state,
     interrupted: () => hint('화면이 잠시 끊겼어요. 읽은 기록은 유지하고 다음 화면을 기다립니다.'),
-    capture: ({ file, count, layout, local, needsServer }, release) => {
+    capture: ({ file, count, layout, local, guildScore, needsServer }, release) => {
       if (signal.aborted) return
       lastCapture = performance.now()
       hint('')
@@ -120,7 +133,7 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
         return
       }
       if (queue.length >= 15) queue.pop()?.release()
-      queue.push({ file, count, layout, local, release })
+      queue.push({ file, count, layout, local, guildScore, release })
       showPending()
       void drain()
     },

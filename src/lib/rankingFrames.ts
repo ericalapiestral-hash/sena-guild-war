@@ -9,6 +9,7 @@ export type Snapshot = {
   count: number
   layout?: CardLayout
   local?: OcrRow[]
+  guildScore?: number
   needsServer: boolean
 }
 export type FrameCommand =
@@ -87,7 +88,7 @@ export function createFrameScanner(roster: string[] | undefined, emit: (event: F
           fastWidth = nativeWidth
         }
         // 첫 장의 서버 응답이 오기 전에도 이미 확보한 맨 윗줄을 판별할 수 있다.
-        return fast(canvas, centers, [...state.rows, ...submitted.values()], layout)
+        return fast(canvas, centers, [...state.rows, ...submitted.values()], layout, serial === 0)
       } catch { /* 기기 판독을 지원하지 않는 경우 AI 판독으로 이어간다. */ }
     }
 
@@ -115,7 +116,7 @@ export function createFrameScanner(roster: string[] | undefined, emit: (event: F
     })
     retained.delete(id - 48)
     const capture = { id, count: frame?.count ?? rows.length, layout: frame?.layout, local: local?.rows,
-      needsServer: id === 1 || !local?.complete }
+      guildScore: local?.guildScore, needsServer: id === 1 || !local?.complete }
     encoding++
     void encodeFrame(canvas).then(file => emit({ type: 'snapshot', capture: { ...capture, file } }))
       .catch(() => {
