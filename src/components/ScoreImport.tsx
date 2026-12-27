@@ -52,12 +52,13 @@ export function ScoreImport({
   const [rows, setRows] = useState<OcrRow[] | null>(null)
   const [rawText, setRawText] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [showRaw, setShowRaw] = useState(false)
   const [target, setTarget] = useState(targets?.[0]?.key ?? 'value')
   const fileRef = useRef<HTMLInputElement>(null)
   // 붙여넣기 리스너는 한 번만 등록되므로, 최신 값을 ref로 건네준다.
   // (예전엔 첫 렌더의 roster를 붙잡아 붙여넣기와 드롭이 다른 결과를 냈다)
-  const runRef = useRef<(f: Blob) => Promise<void>>()
+  const runRef = useRef<(files: File[]) => Promise<void>>()
   const busyRef = useRef(false)
 
   // 미리보기 URL 정리
@@ -72,11 +73,18 @@ export function ScoreImport({
    * 스크롤하며 여러 장을 찍는 게 기본 사용법이다.
    * - 같은 사람이 두 장에 겹치면: 점수가 같으면 그대로, 다르면 새 값으로
    *   바꾸되 '확인 필요'를 붙인다 (조용히 덮어쓰지 않게)
-   * - 이름을 못 붙인 줄은 그대로 쌓아 사람이 고르게 둔다
+   * - 이름을 못 붙인 줄은 사람이 고르게 둔다. 이름 부분만 잘려 비어 있는 줄은
+   *   같은 순위·점수가 온전히 나온 다른 캡처가 있으면 한 줄로 합친다.
    */
   function mergeRows(prev: OcrRow[], added: OcrRow[]): OcrRow[] {
     const out = [...prev]
     for (const r of added) {
+      if (r.rank !== undefined && r.score !== undefined) {
+        const same = (p: OcrRow) => p.rank === r.rank && p.score === r.score
+        if (!r.readName && !r.matched && out.some(same)) continue
+        const blank = out.findIndex(p => same(p) && !p.readName && !p.matched)
+        if (r.matched && blank >= 0) out.splice(blank, 1)
+      }
       if (r.matched) {
         const i = out.findIndex((p) => p.matched === r.matched)
         if (i >= 0) {
@@ -90,40 +98,45 @@ export function ScoreImport({
     return out.sort((a, b) => (b.score ?? -1) - (a.score ?? -1))
   }
 
-  async function run(file: Blob) {
-    if (busyRef.current) return // 읽는 중에 또 넣으면 워커가 겹쳐 폰에서 메모리가 터진다
+  // 폰에서 여러 장을 동시에 읽으면 메모리가 부족해진다. 한 장씩 처리하고
+  // 중간에 실패한 캡처가 있어도 다음 장의 결과로 오류를 지우지 않는다.
+  async function runMany(files: File[]) {
+    const images = files.filter(f => f.type.startsWith('image/'))
+    if (busyRef.current || !images.length) return
     busyRef.current = true
     setError('')
+    setNotice('')
     setBusy(true)
-    setProgress(0)
-    setStatus('준비 중')
-    if (imgUrl) URL.revokeObjectURL(imgUrl)
-    setImgUrl(URL.createObjectURL(file))
+    const failed: number[] = []
+    let reason = ''
     try {
-      const { rows: r, text } = await readImage(file, candidates, (p) => {
-        setProgress(p.progress)
-        setStatus(p.status)
-      }, metric)
-      setRawText(text)
-      setRows((prev) => mergeRows(prev ?? [], r))
-      if (r.length === 0) setError('이 캡처에서는 이름과 점수를 찾지 못했어요. 표가 크게 나오도록 잘라서 다시 올려보세요.')
-    } catch (e) {
-      setError(
-        '글자를 읽는 데 실패했어요. 인터넷 연결을 확인해 주세요. (' +
-          (e instanceof Error ? e.message : String(e)) +
-          ')',
-      )
+      for (const [i, file] of images.entries()) {
+        setProgress(0)
+        setStatus('준비 중')
+        setImgUrl(URL.createObjectURL(file))
+        try {
+          const result = await readImage(file, candidates, (p) => {
+            setProgress(p.progress)
+            setStatus(images.length > 1 ? `${i + 1}/${images.length} · ${p.status}` : p.status)
+          }, metric)
+          setRawText(result.text)
+          setRows(prev => mergeRows(prev ?? [], result.rows))
+          if (!result.rows.length) {
+            failed.push(i + 1)
+            reason = `${result.notice ?? ''} 기기에서도 이름과 ${metric}${josa(metric, '을', '를')} 찾지 못했어요. 순위표가 선명한 원본을 올려주세요.`.trim()
+          } else if (result.notice) setNotice(result.notice)
+        } catch (e) {
+          failed.push(i + 1)
+          reason = e instanceof Error ? e.message : '이미지를 읽지 못했어요.'
+        }
+      }
+      if (failed.length) setError(images.length > 1 ? `${failed.join(', ')}번째 캡처를 확인해 주세요. ${reason}` : reason)
     } finally {
       busyRef.current = false
       setBusy(false)
     }
   }
-  runRef.current = run
-
-  /** 여러 장을 한 번에 받아 차례로 읽는다 (동시에 돌리면 워커가 겹쳐 폰에서 메모리가 터진다) */
-  async function runMany(files: File[]) {
-    for (const f of files.filter((f) => f.type.startsWith('image/'))) await run(f)
-  }
+  runRef.current = runMany
   /** 드롭된 것 중 이미지 전부 */
   const droppedFiles = (e: React.DragEvent) => [...(e.dataTransfer.files ?? [])]
 
@@ -132,7 +145,7 @@ export function ScoreImport({
     const onPaste = (e: ClipboardEvent): void => {
       const item = [...(e.clipboardData?.items ?? [])].find((i) => i.type.startsWith('image/'))
       const file = item?.getAsFile()
-      if (file) { e.preventDefault(); void runRef.current?.(file) }
+      if (file) { e.preventDefault(); void runRef.current?.([file]) }
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
@@ -163,7 +176,7 @@ export function ScoreImport({
           <button onClick={onClose}>취소</button>
           <button
             className="primary"
-            disabled={usable.length === 0}
+            disabled={busy || usable.length === 0}
             onClick={() => {
               onApply(usable.map((r) => ({ name: r.matched as string, value: r.score as number, count: r.count })), target)
               onClose()
@@ -232,12 +245,13 @@ export function ScoreImport({
           <div className="ocr-bar"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
           <span className="muted">{status} {Math.round(progress * 100)}%</span>
           <p className="muted" style={{ margin: '6px 0 0', fontSize: '0.82rem' }}>
-            보통 몇 초면 끝납니다. 서버가 응답하지 않으면 브라우저에서 직접 읽는데, 그때는 30초쯤 걸려요.
+            서버에서 읽지 못하면 이 기기에서 원본을 다시 읽어요. 같은 이미지를 서버에 다시 보내지 않아요.
           </p>
         </div>
       )}
 
       {error && <p className="ocr-error">{error}</p>}
+      {notice && rows?.length ? <p className="muted ocr-notice" role="status">{notice}</p> : null}
 
       {imgUrl && rows && (
         <details className="fdetails">

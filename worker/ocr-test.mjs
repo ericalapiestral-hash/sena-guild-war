@@ -38,6 +38,27 @@ test('기존 요청은 한 번만 판독하며 쉼표, 0점, 누락·잘못된 �
   assert.deepEqual(result.data.rows.map(r => r.score), [12345678, 0])
 })
 
+test('일반 공성전 캡처는 길드 총점 없이 기존 개인별 배열 형식으로 한 번만 요청한다', async () => {
+  const row = { rank: 1, name: '새벽별', score: 12345678 }
+  const { calls, data, used } = await read({ metric: '점수', replies: [JSON.stringify([row])] })
+  assert.equal(used, 1)
+  assert.equal(calls.length, 1)
+  const prompt = calls[0].input.messages[0].content[0].text
+  assert.match(prompt, /JSON 배열만/)
+  assert.doesNotMatch(prompt, /guildScore|count/)
+  assert.match(prompt, /새벽별/)
+  assert.deepEqual(data.rows, [row])
+  assert.equal(data.verification, 'single')
+})
+
+test('빈 배열도 단일 응답으로 돌려주고 같은 캡처를 재과금하지 않는다', async () => {
+  const { calls, data, status, used } = await read({ metric: '점수', replies: ['[]'] })
+  assert.equal(status, 200)
+  assert.equal(used, 1)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(data.rows, [])
+})
+
 test('교차 판독은 명단에 독립적인 두 번째 결과를 별도로 반환한다', async () => {
   const other = { ...first, score: 12345679 }
   const result = await read({ mode: 'verify', replies: [[first], JSON.stringify({ rows: [other] })] })

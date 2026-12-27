@@ -1,7 +1,8 @@
 // 게임 결과 화면 캡처에서 '닉네임 + 점수'를 읽어내는 도구.
 //
-// 브라우저 안에서 도는 OCR(tesseract.js)이라 서버도 API 키도 필요 없다.
+// 사용자가 고른 이미지 한 장을 서버에서 읽고, 실패하면 브라우저에서 원본으로 재시도한다.
 //
+// 공성전은 먼저 카드의 경계와 글자 모양을 대조한다. 그 밖에는 아래처럼 일반 OCR을 쓴다.
 // 통째로 읽어서 줄 단위로 자르는 방식은 이 화면에서 통하지 않는다. 실측해 보면
 // 이름과 점수가 서로 다른 줄로 튀어나오고, 왼쪽 일러스트와 상단 재화 숫자까지
 // 뒤섞인다. 그래서 **좌표로 행을 잡는다**:
@@ -364,7 +365,7 @@ function draw(bmp: ImageBitmap, w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
-  const ctx = c.getContext('2d')
+  const ctx = c.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('캔버스를 만들 수 없어요')
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(bmp, 0, 0, w, h)
@@ -451,8 +452,12 @@ function cropToList(c: HTMLCanvasElement): HTMLCanvasElement {
 async function toUploadBlob(file: Blob): Promise<{ b64: string; mime: string }> {
   const bmp = await createImageBitmap(file)
   const k = Math.min(1, 1280 / Math.max(bmp.width, bmp.height))
-  const c = cropToList(draw(bmp, Math.round(bmp.width * k), Math.round(bmp.height * k)))
-  bmp.close()
+  let c: HTMLCanvasElement
+  try {
+    c = cropToList(draw(bmp, Math.round(bmp.width * k), Math.round(bmp.height * k)))
+  } finally {
+    bmp.close()
+  }
   const blob: Blob = await new Promise((res, rej) =>
     c.toBlob((b) => (b ? res(b) : rej(new Error('이미지 변환 실패'))), 'image/jpeg', 0.92),
   )
@@ -495,6 +500,8 @@ async function readImageApi(
       body: JSON.stringify({ image: b64, mime, roster, metric }),
       signal: ctrl.signal,
     })
+    if (res.status === 429) throw new Error('서버 판독 한도에 도달했어요.')
+    if (res.status === 401 || res.status === 403) throw new Error('서버 판독 권한을 확인할 수 없어요. 다시 로그인해 주세요.')
     data = await res.json()
   } finally {
     clearTimeout(timer)
@@ -544,35 +551,70 @@ async function readImageApi(
   // 다른 화면(길드 랭킹 등)이면 명단에 붙는 비율이 낮다 — 표를 내놓지 않는다
   const hit = rows.filter((r) => r.matched).length
   if (rows.length >= 3 && hit / rows.length < 0.4) return { rows: [], text: '' }
-  return { rows, text: data.rows.map((r) => `${r.name}  ${r.score}`).join('\n') }
+  return { rows, text: rows.map(r => r.raw).join('\n') }
 }
 
-/**
- * 이미지에서 이름과 점수를 읽는다.
- * 기본은 서버(/ocr)의 AI 모델 — 몇 초면 끝나고 게임 폰트도 잘 읽는다.
- * 서버가 죽었거나 무료 할당량이 바닥나면 브라우저 tesseract로 폴백한다.
- */
+type Reading = { rows: OcrRow[]; text: string }
+
+// HTTP 성공이어도 빈 목록이거나 명단과 연결된 점수가 없으면 원본을 다시 본다.
+// 서버에 같은 이미지를 재전송하지 않고, 사람이 지정할 수 있는 결과도 보존한다.
+export async function readWithFallback(server: () => Promise<Reading>, local: () => Promise<Reading>,
+  onProgress?: (p: OcrProgress) => void): Promise<Reading & { notice?: string }> {
+  let first: Reading = { rows: [], text: '' }
+  let reason = '서버가 명단과 일치하는 기록을 찾지 못했어요.'
+  try {
+    const response = await server()
+    first = { ...response, rows: dropPinnedSelfRow(response.rows) }
+    if (first.rows.some(r => r.matched && r.score !== undefined)) return first
+  } catch (error) {
+    reason = error instanceof Error && error.message.startsWith('서버 판독 ')
+      ? error.message : '서버에서 캡처를 읽지 못했어요.'
+  }
+  onProgress?.({ progress: 0, status: reason + ' 기기에서 원본을 다시 읽고 있어요.' })
+  try {
+    const second = await local()
+    const rows = dropPinnedSelfRow(second.rows)
+    if (rows.some(r => r.matched && r.score !== undefined) || (!first.rows.length && rows.length)) {
+      return { ...second, rows, notice: reason + ' 기기에서 읽은 결과를 확인해 주세요.' }
+    }
+  } catch {
+    if (!first.rows.length) throw new Error(reason + ' 기기 판독도 실패했어요. 이미지 형식과 네트워크를 확인해 주세요.')
+  }
+  return { ...first, notice: first.rows.length ? '닉네임을 확인하고 길드원을 직접 선택해 주세요.' : reason }
+}
+
 export async function readImage(
   file: Blob,
   roster: string[],
   onProgress?: (p: OcrProgress) => void,
-  /** 화면에 적힌 수치 이름 ('점수' | '딜량') — 서버 프롬프트에만 쓰인다 */
+  /** 화면에 적힌 수치 이름 ('점수' | '딜량') */
   metric?: string,
-): Promise<{ rows: OcrRow[]; text: string }> {
-  // 본인 고정행 제거는 서버·브라우저 어느 경로로 읽었든 똑같이 건다
-  try {
-    const r = await readImageApi(file, roster, onProgress, metric)
-    return { ...r, rows: dropPinnedSelfRow(r.rows) }
-  } catch {
-    onProgress?.({ progress: 0, status: '서버가 응답하지 않아 브라우저에서 읽어요' })
-    const r = await readImageLocal(file, roster, onProgress)
-    return { ...r, rows: dropPinnedSelfRow(r.rows) }
-  }
+): Promise<Reading & { notice?: string }> {
+  return readWithFallback(
+    () => readImageApi(file, roster, onProgress, metric),
+    async () => {
+      if (metric === '점수') {
+        try {
+          const { readSiegeCards } = await import('./siegeScreenshot')
+          const bmp = await createImageBitmap(file)
+          try {
+            const scale = Math.min(1, 1920 / Math.max(bmp.width, bmp.height))
+            const rows = readSiegeCards(draw(bmp, Math.round(bmp.width * scale), Math.round(bmp.height * scale)), roster)
+            if (rows.length) return { rows, text: rows.map(r => r.raw).join('\n') }
+          } finally {
+            bmp.close()
+          }
+        } catch { /* 글꼴이나 캔버스를 지원하지 않는 기기는 일반 문자 인식으로 이어간다. */ }
+      }
+      return readImageLocal(file, roster, onProgress)
+    },
+    onProgress,
+  )
 }
 
 /**
  * 브라우저 안에서 읽는 예비 경로 (tesseract.js).
- * 서버(/ocr)가 안 될 때만 쓴다 — 무겁고 느리지만 인터넷이 아예 없어도 돈다.
+ * 처음에는 문자 인식 엔진과 언어 파일을 내려받아야 한다.
  * tesseract.js는 이 기능을 쓸 때만 동적 import로 불러와 첫 화면 로딩에 영향이 없다.
  */
 async function readImageLocal(
@@ -584,13 +626,26 @@ async function readImageLocal(
   const { canvas, bmp, scale } = await toCanvas(file)
   const W = canvas.width
 
-  const worker = await createWorker('kor+eng', 1, {
+  // 언어 파일 로드 실패는 createWorker가 끝나지 않고 errorHandler에만 올 수 있다.
+  // 다음 캡처까지 영원히 기다리지 않게 하고, 늦게 시작된 워커는 바로 종료한다.
+  let expired = false
+  let fail!: (error: unknown) => void
+  const failed = new Promise<never>((_, reject) => { fail = reject })
+  const timer = setTimeout(() => fail(new Error('기기 판독 준비 시간 초과')), 30_000)
+  const loading = createWorker('kor+eng', 1, {
+    errorHandler: fail,
     logger: (m: { status: string; progress: number }) => {
       // 준비 단계(코어·학습데이터 내려받기)만 그대로 보여 준다.
       // 판독은 호출이 수십 번이라 로거를 그대로 쓰면 진행률이 널뛴다.
-      if (m.status !== 'recognizing text') onProgress?.({ progress: (m.progress ?? 0) * 0.25, status: m.status })
+      if (!expired && m.status !== 'recognizing text') onProgress?.({ progress: (m.progress ?? 0) * 0.25, status: m.status })
     },
   })
+  const worker = await Promise.race([loading, failed]).catch(error => {
+    expired = true
+    bmp.close()
+    void loading.then(w => w.terminate()).catch(() => {})
+    throw error
+  }).finally(() => clearTimeout(timer))
 
   const step = (done: number, total: number, status: string) =>
     onProgress?.({ progress: 0.3 + 0.7 * (done / Math.max(1, total)), status })
