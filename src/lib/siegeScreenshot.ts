@@ -40,17 +40,18 @@ export function findCards({ data, width, height }: ImageData) {
     }
   }
   const n = bands.length
-  if (n < 4 || n > 6) return
+  if (n < 3 || n > 6) return
   // 첫 행의 위, 마지막 행의 아래가 잘려도 나머지 경계로 간격을 잰다.
   const pitch = ((bands[n - 1].top - bands[1].top) + (bands[n - 2].bottom - bands[0].bottom)) / (2 * (n - 2))
-  if (pitch < width * 0.032 || pitch > width * 0.13) return
+  // 순위와 초상화 없이 이름부터 점수까지만 잘라 올리면 한 행이 폭의 약 17%다.
+  if (pitch < width * 0.025 || pitch > width * 0.19) return
   for (let i = 1; i < n; i++) {
     const gap = bands[i].top - bands[i - 1].bottom
     if (gap <= 0 || gap > pitch * 0.21) return
     if (i < n - 1 && Math.abs(bands[i].bottom - bands[i].top - pitch * 106 / 114) > pitch * 0.1) return
   }
   const top = bands[0].top, bottom = bands[n - 1].bottom
-  if (bottom - top < pitch * 4.2 || bottom - top > pitch * 5.1) return
+  if (bottom - top < pitch * 2.25 || bottom - top > pitch * 5.1) return
   // 첫 행과 마지막 행은 잘릴 수 있어 안쪽 경계에서 중심을 구한다.
   const half = pitch * 53 / 114
   const centers = bands.map((band, i) => i === 0 ? band.bottom - half : band.top + half)
@@ -58,24 +59,43 @@ export function findCards({ data, width, height }: ImageData) {
   return { right, scale: pitch / 114, centers }
 }
 
-// 실제 읽은 순위가 연속되고, 이름이 겹치지 않으며, 점수가 순위와 맞을 때만 쓴다.
+// 순위가 보이면 연속성을 확인한다. 순위 칸을 통째로 자른 경우는 모든 이름을 확인한다.
 // 모르는 이름은 다른 길드원에게 임의로 붙이지 않고 직접 선택하도록 남긴다.
 export function checkedRows(lines: ReadLine[]): OcrRow[] {
   if (lines.length < 3 || lines.length > 5) return []
   const names = new Set<string>()
   const result: OcrRow[] = []
+  const ranked = lines.some(line => line.rank !== undefined)
   for (const [i, { rank, name, score, confidence }] of lines.entries()) {
-    if (!rank || rank > LAST_RANK || rank < 1 || !Number.isInteger(rank)
-      || score === undefined || score < 0 || !Number.isSafeInteger(score)
-      || (i && (rank !== lines[i - 1].rank! + 1 || score > lines[i - 1].score!))) return []
+    if (ranked && (!rank || rank > LAST_RANK || rank < 1 || !Number.isInteger(rank)
+      || (i && rank !== lines[i - 1].rank! + 1))) return []
+    if (score === undefined || score < 0 || !Number.isSafeInteger(score)
+      || (i && score > lines[i - 1].score!)) return []
     if (name) {
       if (names.has(name)) return []
       names.add(name)
     }
     result.push({ rank, matched: name, readName: name ?? '', score, confidence: confidence ?? 0,
-      raw: `${rank}위 · ${name || '(이름 확인)'}   ${score.toLocaleString()}` })
+      raw: `${rank ? rank + '위 · ' : ''}${name || '(이름 확인)'}   ${score.toLocaleString()}` })
   }
-  return names.size >= lines.length - 1 ? result : []
+  return names.size >= lines.length - (ranked ? 1 : 0) ? result : []
+}
+
+// 일부 숫자나 이름만 읽힌 캡처는 서버 판독까지 실패했을 때 확인용으로 남긴다.
+// 누락된 숫자나 순위를 추정하지 않는다. 같은 이름이 둘이면 직접 선택하게 한다.
+export function reviewRows(lines: ReadLine[]): OcrRow[] {
+  const anchors = lines.filter(l => l.score !== undefined && l.name)
+  const ranks = lines.flatMap(({ rank }, i) => rank ? [rank - i] : [])
+  const consecutive = ranks.length >= 3 && new Set(ranks).size === 1
+  if (new Set(anchors.map(l => l.name)).size < 2 && !consecutive) return []
+  if (lines.filter(l => l.score !== undefined).length < 2) return []
+  return lines.map(({ rank, name, score, confidence }) => {
+    const unique = name && lines.filter(l => l.name === name).length === 1
+    const matched = unique && (confidence ?? 0) >= 0.85 ? name : undefined
+    return { rank: consecutive ? rank : undefined, matched, readName: name ?? '', score,
+      confidence: confidence ?? 0, suggestion: matched ? undefined : name, review: true,
+      raw: `${consecutive && rank ? rank + '위 · ' : ''}${name || '(이름 확인)'}   ${score?.toLocaleString() ?? '(점수 확인)'}` }
+  })
 }
 
 function parseDigits(s: string) {
@@ -204,6 +224,28 @@ function nameEnd({ ink, width, height }: Mask) {
   return width
 }
 
+function nameInk(line: Mask, scale: number) {
+  const end = nameEnd(line)
+  let bottom = line.height - 1
+  const at = (y: number) => line.ink.subarray(y * line.width, y * line.width + end)
+  while (bottom >= 0 && !at(bottom).some(Boolean)) bottom--
+  const h = Math.round(11 * scale)
+  if (bottom < h || end < 10 * scale) return
+  const strip = new Float32Array(128)
+  let start = end
+  for (let y = bottom - h + 1; y <= bottom; y++) {
+    const x = at(y).indexOf(1)
+    if (x >= 0) start = Math.min(start, x)
+  }
+  for (let y = bottom - h + 1; y <= bottom; y++) {
+    at(y).forEach((ink, x) => {
+      if (ink) strip[Math.floor((x - start) / (3 * scale))] += ink
+    })
+  }
+  const norm = Math.hypot(...strip)
+  return norm ? strip.map(x => x / norm) : undefined
+}
+
 // 숫자 사이의 빈 열이 압축 과정에서 사라져도 각 자리를 따로 검증한다.
 function readDigits(line: Mask, read: (part: Shape) => string | undefined) {
   const { ink, width, height } = line
@@ -235,26 +277,34 @@ function readDigits(line: Mask, read: (part: Shape) => string | undefined) {
   return parseDigits(text)
 }
 
-// 기기 기본 글꼴의 6·9는 끝이 휘어 있다. 게임처럼 끝이 대각선인
-// 형태도 원과 직선으로 그려서 대조한다. 한 모양을 반 바퀴 돌리면 9가 된다.
-function addDiagonalDigits(ctx: Context, digits: Sample[], ranks: Sample[]) {
-  for (const label of ['6', '9']) {
+// 시스템 글꼴에 따라 1의 밑줄, 4의 세로획, 6과 9의 끝 모양이 다르다.
+// 순위표 숫자의 획을 직접 그려 기기에 관계없이 같은 기준으로 대조한다.
+function numberSamples(ctx: Context) {
+  const paths = [
+    'M10 2 C20 2 20 24 10 24 C0 24 0 2 10 2 Z',
+    'M2 8 L9 2 H10 V24 M2 24 H17',
+    'M2 8 C2 -1 16 0 15 8 Q15 12 3 24 H17',
+    'M2 8 C3 -2 17 1 15 8 Q14 13 7 13 C21 12 17 24 9 24 Q3 24 2 19',
+    'M14 26 V2 H13 L2 17 H19',
+    'M16 2 H5 L3 12 C20 6 20 30 2 22',
+    'M14 1 L3 14 A6.7 6.7 0 1 0 4 13',
+    'M1 2 H16 L5 26',
+    'M9 13 C0 12 1 2 9 2 C17 2 18 12 9 13 C0 14 0 24 9 24 C18 24 18 14 9 13',
+    'M4 25 L15 12 A6.7 6.7 0 1 0 14 13',
+  ]
+  return paths.map((path, i) => {
     ctx.save()
     ctx.fillStyle = 'white'
-    ctx.fillRect(0, 0, 40, 40)
-    ctx.translate(20, 20)
-    if (label === '9') ctx.rotate(Math.PI)
-    ctx.lineWidth = 3.6
-    ctx.beginPath()
-    ctx.arc(0, 5, 6.6, 0, 2 * Math.PI)
-    ctx.moveTo(-5.7, 1.6)
-    ctx.lineTo(4.2, -12.6)
-    ctx.stroke()
+    ctx.fillRect(0, 0, 48, 60)
+    ctx.translate(4, 4)
+    ctx.scale(2, 2)
+    ctx.lineWidth = 3.5
+    ctx.lineJoin = 'round'
+    ctx.stroke(new Path2D(path))
     ctx.restore()
-    const line = mask(ctx.getImageData(0, 0, 40, 40))
-    digits.push({ label, ...shape(line, 14)! })
-    ranks.push({ label, ...shape(line, 24)! })
-  }
+    const line = mask(ctx.getImageData(0, 0, 48, 60))
+    return { label: String(i), ...shape(line, 14)! }
+  })
 }
 
 // 밝기에 따라 못 읽는 경우는 허용하되, 서로 다른 값이 나오면 사용하지 않는다.
@@ -280,9 +330,27 @@ export function readSiegeCards(source: HTMLCanvasElement, roster: string[]): Ocr
   const board = findCards(small.getImageData(0, 0, probe.width, probe.height))
   if (!board || board.centers.length < 3) return []
   const scale = board.scale * ratio
-  const left = board.right * ratio - 1737 * scale
-  if (scale < 0.46 || left + 814 * scale < 0) return []
+  let left = board.right * ratio - 1737 * scale
+  if (scale < 0.46 || left + 1090 * scale < 0) return []
   const centers = board.centers.map(y => y * ratio)
+  // 오른쪽 여백까지 잘린 표는 마지막 숫자의 실제 위치로 가로 기준을 맞춘다.
+  if (board.right >= probe.width - 1) {
+    const ctx = source.getContext('2d')
+    if (!ctx) return []
+    const w = Math.ceil(48 * scale)
+    const margins = centers.map(y => {
+      const { data } = ctx.getImageData(source.width - w, Math.round(y - 16 * scale), w, Math.round(32 * scale))
+      let end = 0
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 1] < 100) end = Math.max(end, (i / 4) % w + 1)
+      }
+      return w - end
+    }).sort((a, b) => a - b)
+    const gap = margins[Math.floor(margins.length / 2)]
+    if (gap < scale || gap > 25 * scale) return []
+    left = source.width - gap - 1718 * scale
+  }
+  const hasRank = left + 814 * scale >= 0
   const width = Math.round(1920 * scale)
   const canvas = document.createElement('canvas')
   canvas.width = 920
@@ -291,12 +359,12 @@ export function readSiegeCards(source: HTMLCanvasElement, roster: string[]): Ocr
   if (!ctx) return []
   const fonts = ['32px Arial', 'bold 32px Arial', '32px sans-serif', 'bold 32px sans-serif',
     '500 32px "Pretendard Variable", sans-serif', '500 32px "Noto Sans CJK KR", sans-serif']
-  const zoom = width < 1152 ? 2 : 1
+  const zoom = width < 1450 ? 2 : 1
   const scaled = (sizes: number[]) => sizes.flatMap(size => fonts.map(font =>
     font.replace('32px', size * width * zoom / 1920 + 'px')))
-  const digits = samples(ctx, Array.from('0123456789'), scaled([32, 34, 36]), 14)
-  const ranks = samples(ctx, Array.from({ length: LAST_RANK }, (_, i) => String(i + 1)), scaled([40, 48, 55]), 24)
-  addDiagonalDigits(ctx, digits, ranks)
+  const digits = numberSamples(ctx)
+  digits.push(...samples(ctx, Array.from('0123456789'), scaled([32, 34, 36]), 14))
+  const ranks = hasRank ? samples(ctx, Array.from({ length: LAST_RANK }, (_, i) => String(i + 1)), scaled([40, 48, 55]), 24) : []
   const readDigit = (part: Shape) => identify(part, digits, 0.77, 0.022)?.label
   const size = 28 * width / 1920
   const names = samples(ctx, [...new Set(roster)], [
@@ -319,12 +387,16 @@ export function readSiegeCards(source: HTMLCanvasElement, roster: string[]): Ocr
   if (!src) return []
   // 1920×1080 공성전 기준 가로 위치. 세로 위치는 검출된 카드에 맞춘다.
   const lines = centers.map(y => {
-    const area = (x: number, dy: number, w: number, h: number) =>
-      src.getImageData(Math.round((left + x * scale - x0) * zoom), Math.round((y + dy * scale - y0) * zoom),
-        Math.round(w * scale * zoom), Math.round(h * scale * zoom))
+    // 범위 밖 픽셀은 투명한 검정이다. 이를 카드의 어두운 구분선으로 오인하지 않게 자른다.
+    const area = (x: number, dy: number, w: number, h: number) => {
+      const from = Math.max(0, Math.round(left + x * scale))
+      const to = Math.min(source.width, Math.round(left + (x + w) * scale))
+      return src.getImageData((from - x0) * zoom, Math.round((y + dy * scale - y0) * zoom),
+        (to - from) * zoom, Math.round(h * scale * zoom))
+    }
     const score = area(1444, -22, 284, 44)
     const name = area(1059, -42, 374, 44)
-    const rank = area(814, -28, 111, 56)
+    const rank = hasRank ? area(814, -28, 111, 56) : undefined
     let confidence = 0
     const nickname = consistentRead([142, 110, 175], threshold => {
       const line = mask(name, false, threshold)
@@ -334,17 +406,29 @@ export function readSiegeCards(source: HTMLCanvasElement, roster: string[]): Ocr
     })
     return {
       // 밝은 훈장 장식은 제외하고, 두 자리 순위는 글자별 대조로 보완한다.
-      rank: consistentRead([194, 204, 222, 230], threshold => {
+      rank: rank && consistentRead([194, 204, 222, 230], threshold => {
         const line = mask(rank, true, threshold)
         const full = identify(shape(line, 24), ranks, 0.76, 0.02)
         if (full) return Number(full.label)
         const value = readDigits(line, readDigit)
-        if (value && value >= 10 && value <= LAST_RANK) return value
+        if (value && value <= LAST_RANK) return value
       }),
       name: nickname,
+      nameInk: nameInk(mask(name), scale * zoom),
       confidence: nickname ? confidence : 0,
       score: consistentRead([142, 110, 175], threshold => readDigits(mask(score, false, threshold), readDigit)),
     }
   })
-  return checkedRows(lines)
+  const checked = checkedRows(lines)
+  const rows = checked.length ? checked : reviewRows(lines)
+  rows.forEach((row, i) => {
+    row.nameInk = lines[i].nameInk
+    if (row.matched && row.score !== undefined && row.confidence >= 0.85 && !row.review) return
+    // 원본에서 닉네임과 점수만 남겨 여러 장을 합친 뒤에도 해당 행과 대조할 수 있게 한다.
+    canvas.width = 550
+    canvas.height = 50
+    ctx.drawImage(source, left + 1059 * scale, centers[i] - 40 * scale, 662 * scale, 60 * scale, 0, 0, 550, 50)
+    row.preview = canvas.toDataURL('image/png')
+  })
+  return rows
 }

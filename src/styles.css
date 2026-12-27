@@ -1336,6 +1336,7 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
 .ocr-table { max-height: 340px; overflow-y: auto; margin-top: 8px; }
 .ocr-table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
 .ocr-raw { font-size: 0.82rem; color: var(--text-2); word-break: break-all; }
+.ocr-line-preview { display: block; width: 255px; max-width: 100%; margin-bottom: 5px; border-radius: 3px; }
 .ocr-warn {
   display: inline-block;
   margin-left: 6px;

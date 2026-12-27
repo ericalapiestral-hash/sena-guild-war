@@ -1,8 +1,8 @@
 // node --test worker/ocr-client-test.mjs (Node 22.18 이상)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { matchName, parseLines, readWithFallback } from '../src/lib/ocr.ts'
-import { checkedRows, findCards } from '../src/lib/siegeScreenshot.ts'
+import { completeCapture, matchName, ocrLimit, parseLines, readWithFallback, sameCaptureRow } from '../src/lib/ocr.ts'
+import { checkedRows, findCards, reviewRows } from '../src/lib/siegeScreenshot.ts'
 
 test('스크린샷에서 닉네임 뒤의 숫자와 점수를 구분하고 미참여자의 0점도 남긴다', () => {
   const roster = ['푸른하늘', 'Test07', '새별']
@@ -34,6 +34,53 @@ test('게임 메뉴 문구나 빈 줄을 길드원으로 연결하지 않는다'
 
 const player = { rank: 1, matched: '푸른하늘', score: 0 }
 const pinned = { rank: 27, matched: '새별', score: 777 }
+
+test('하루 제한은 한국 시각 오전 9시, 분당 제한은 1분 후로 구분한다', () => {
+  const now = Date.parse('2026-12-31T23:59:50Z')
+  const daily = ocrLimit('daily', now)
+  assert.equal(daily.until, Date.parse('2027-01-01T00:00:00Z'))
+  assert.match(daily.message, /오전 9시/)
+  assert.equal(ocrLimit('rate', now).until, now + 60_000)
+  assert.match(ocrLimit('rate', now).message, /1분/)
+  assert.doesNotMatch(ocrLimit(undefined, now).message, /일일/)
+})
+
+test('순위가 잘린 캡처는 동점만으로 합치지 않고 이름 아래쪽의 획도 비교한다', () => {
+  const a = { score: 123, nameInk: new Float32Array([0.6, 0.8]) }
+  assert.equal(sameCaptureRow(a, { score: 123 }), false)
+  assert.equal(sameCaptureRow(a, { score: 123, nameInk: new Float32Array([1, 0]) }), false)
+  assert.equal(sameCaptureRow(a, { ...a }), true)
+  assert.equal(sameCaptureRow(a, { ...a, score: 124 }), false)
+  assert.equal(sameCaptureRow({ ...a, rank: 1 }, { ...a, rank: 2 }), false)
+  assert.equal(sameCaptureRow({ ...a, rank: 1 }, { score: 123, rank: 1 }), true)
+})
+
+test('순위 없는 표도 이름과 점수가 전부 확실하면 서버 호출을 생략한다', () => {
+  const lines = ['새벽별', '푸른하늘', '새별'].map((name, i) => ({ name, score: 200 - i * 100, confidence: 0.9 }))
+  const rows = checkedRows(lines)
+  assert.equal(completeCapture(rows), true)
+  assert.equal(rows[0].rank, undefined)
+  assert.equal(completeCapture([]), false)
+  for (const patch of [{ confidence: 0.72 }, { matched: undefined }, { score: undefined }, { review: true }]) {
+    assert.equal(completeCapture([{ ...rows[0], ...patch }, ...rows.slice(1)]), false)
+  }
+  assert.equal(checkedRows([lines[0], lines[1], { score: 0 }]).length, 0)
+})
+
+test('확인용 판독은 잘린 숫자를 0으로 바꾸지 않고 닉네임 중복을 자동 연결하지 않는다', () => {
+  const lines = [
+    { rank: 4, name: '새별', score: 330, confidence: 0.94 },
+    { rank: 5, name: '새별', score: 210, confidence: 0.90 },
+    { rank: 6, name: '하늘', confidence: 0.90 },
+    { rank: 7, name: '유성', score: 0, confidence: 0.76 },
+  ]
+  const rows = reviewRows(lines)
+  assert.deepEqual(rows.map(r => r.matched), [undefined, undefined, '하늘', undefined])
+  assert.equal(rows[2].score, undefined)
+  assert.equal(rows[3].score, 0)
+  assert.equal(completeCapture(rows), false)
+  assert.deepEqual(reviewRows([{ score: 123 }, { score: 50 }, { score: 25 }]), [])
+})
 
 test('일치하는 0점은 성공이며 고정된 본인 순위는 제외한다', async () => {
   let reads = 0

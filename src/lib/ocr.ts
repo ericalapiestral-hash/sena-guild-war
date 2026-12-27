@@ -1,6 +1,6 @@
 // 게임 결과 화면 캡처에서 '닉네임 + 점수'를 읽어내는 도구.
 //
-// 사용자가 고른 이미지 한 장을 서버에서 읽고, 실패하면 브라우저에서 원본으로 재시도한다.
+// 사용자가 고른 공성전 이미지는 기기에서 먼저 읽고, 확인이 필요한 경우에만 서버를 쓴다.
 //
 // 공성전은 먼저 카드의 경계와 글자 모양을 대조한다. 그 밖에는 아래처럼 일반 OCR을 쓴다.
 // 통째로 읽어서 줄 단위로 자르는 방식은 이 화면에서 통하지 않는다. 실측해 보면
@@ -37,6 +37,21 @@ export interface OcrRow {
   suggestion?: string
   /** 목록에서 읽은 순위 (여러 장을 합칠 때 정렬용) */
   rank?: number
+  /** 일부 칸만 판독되어 확인이 필요한 행과 기기 안에서만 보여 줄 원본 조각 */
+  review?: boolean
+  preview?: string
+  /** 순위가 잘린 캡처끼리 겹치는 행을 찾는 데만 쓰는 닉네임 하단 획 분포 */
+  nameInk?: Float32Array
+}
+
+export function sameCaptureRow(a: OcrRow, b: OcrRow) {
+  if (a.score === undefined || a.score !== b.score) return false
+  if (a.rank !== undefined && b.rank !== undefined) return a.rank === b.rank
+  // 동점만으로는 같은 사람이 아니다. 위쪽이 잘려도 남아 있는 글자 하단을 대조한다.
+  if (!a.nameInk || !b.nameInk || a.nameInk.length !== b.nameInk.length) return false
+  let similarity = 0
+  for (let i = 0; i < a.nameInk.length; i++) similarity += a.nameInk[i] * b.nameInk[i]
+  return similarity >= 0.97
 }
 
 /** 길드원 랭킹으로 인정할 최대 순위 — 이보다 크면 다른 목록(개인 랭킹 등)으로 본다 */
@@ -467,7 +482,20 @@ async function toUploadBlob(file: Blob): Promise<{ b64: string; mime: string }> 
   return { b64: btoa(bin), mime: 'image/jpeg' }
 }
 
-/** 서버(/ocr)의 AI 모델로 읽는 기본 경로 */
+// /ocr의 분당 제한과 UTC 날짜별 제한은 둘 다 429다. 모르는 응답을 일일 한도로 단정하지 않는다.
+export function ocrLimit(code: unknown, now: number) {
+  if (code === 'daily') {
+    const until = new Date(now)
+    until.setUTCHours(24, 0, 0, 0)
+    return { until: until.getTime(), message: '서버 판독 일일 한도를 다 썼어요. 매일 오전 9시(한국 시간)에 초기화돼요.' }
+  }
+  if (code === 'rate') return { until: now + 60_000, message: '서버 판독 요청이 많아요. 1분 후 다시 시도해 주세요.' }
+  return { until: now, message: '서버 판독 요청이 제한됐어요. 잠시 후 다시 시도해 주세요.' }
+}
+
+// 한도가 확인된 뒤 같은 사람이 연이어 올리는 캡처는 기기에서만 처리한다.
+let pause: (ReturnType<typeof ocrLimit> & { user: string }) | undefined
+
 async function readImageApi(
   file: Blob,
   roster: string[],
@@ -476,9 +504,12 @@ async function readImageApi(
 ): Promise<{ rows: OcrRow[]; text: string }> {
   const { WORKER_URL } = await import('../data/config')
   // 이 파일은 캡처를 쓸 때만 동적으로 불린다 — 의존도 같은 방식으로 늦게 가져온다
-  const { authHeaders } = await import('../session')
+  const { authHeaders, getMe } = await import('../session')
   const base = (WORKER_URL || '').replace(/\/+$/, '')
   if (!base) throw new Error('서버 주소가 없어요')
+  const user = getMe()
+  if (pause?.user === user && Date.now() < pause.until) throw new Error(pause.message)
+  pause = undefined
 
   onProgress?.({ progress: 0.15, status: '이미지 준비 중' })
   const { b64, mime } = await toUploadBlob(file)
@@ -500,7 +531,11 @@ async function readImageApi(
       body: JSON.stringify({ image: b64, mime, roster, metric }),
       signal: ctrl.signal,
     })
-    if (res.status === 429) throw new Error('서버 판독 한도에 도달했어요.')
+    if (res.status === 429) {
+      const body = await res.json().catch(() => null)
+      pause = { user, ...ocrLimit(body?.code, Date.now()) }
+      throw new Error(pause.message)
+    }
     if (res.status === 401 || res.status === 403) throw new Error('서버 판독 권한을 확인할 수 없어요. 다시 로그인해 주세요.')
     data = await res.json()
   } finally {
@@ -575,12 +610,31 @@ export async function readWithFallback(server: () => Promise<Reading>, local: ()
     const second = await local()
     const rows = dropPinnedSelfRow(second.rows)
     if (rows.some(r => r.matched && r.score !== undefined) || (!first.rows.length && rows.length)) {
-      return { ...second, rows, notice: reason + ' 기기에서 읽은 결과를 확인해 주세요.' }
+      const note = rows.some(r => r.review)
+        ? ' 원본과 비교해 빈칸이 있으면 채워 주세요.'
+        : ' 기기에서 읽은 결과를 확인해 주세요.'
+      return { ...second, rows, notice: reason + note }
     }
   } catch {
     if (!first.rows.length) throw new Error(reason + ' 기기 판독도 실패했어요. 이미지 형식과 네트워크를 확인해 주세요.')
   }
   return { ...first, notice: first.rows.length ? '닉네임을 확인하고 길드원을 직접 선택해 주세요.' : reason }
+}
+
+export function completeCapture(rows: OcrRow[]) {
+  return rows.length >= 3 && rows.every(row => row.matched && row.score !== undefined
+    && row.confidence >= 0.85 && !row.review && !row.ambiguous)
+}
+
+async function readCards(file: Blob, roster: string[]): Promise<OcrRow[]> {
+  const { readSiegeCards } = await import('./siegeScreenshot')
+  const bmp = await createImageBitmap(file)
+  try {
+    const scale = Math.min(1, 1920 / Math.max(bmp.width, bmp.height))
+    return readSiegeCards(draw(bmp, Math.round(bmp.width * scale), Math.round(bmp.height * scale)), roster)
+  } finally {
+    bmp.close()
+  }
 }
 
 export async function readImage(
@@ -590,24 +644,18 @@ export async function readImage(
   /** 화면에 적힌 수치 이름 ('점수' | '딜량') */
   metric?: string,
 ): Promise<Reading & { notice?: string }> {
+  let cards: Reading | undefined
+  if (metric === '점수') {
+    onProgress?.({ progress: 0.05, status: '기기에서 순위표 확인 중' })
+    const rows = await readCards(file, roster).catch(() => [])
+    if (rows.length) {
+      cards = { rows, text: rows.map(r => r.raw).join('\n') }
+      if (completeCapture(rows)) return cards
+    }
+  }
   return readWithFallback(
     () => readImageApi(file, roster, onProgress, metric),
-    async () => {
-      if (metric === '점수') {
-        try {
-          const { readSiegeCards } = await import('./siegeScreenshot')
-          const bmp = await createImageBitmap(file)
-          try {
-            const scale = Math.min(1, 1920 / Math.max(bmp.width, bmp.height))
-            const rows = readSiegeCards(draw(bmp, Math.round(bmp.width * scale), Math.round(bmp.height * scale)), roster)
-            if (rows.length) return { rows, text: rows.map(r => r.raw).join('\n') }
-          } finally {
-            bmp.close()
-          }
-        } catch { /* 글꼴이나 캔버스를 지원하지 않는 기기는 일반 문자 인식으로 이어간다. */ }
-      }
-      return readImageLocal(file, roster, onProgress)
-    },
+    async () => cards ?? readImageLocal(file, roster, onProgress),
     onProgress,
   )
 }

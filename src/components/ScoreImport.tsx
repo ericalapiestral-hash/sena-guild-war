@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Modal } from './Modal'
-import { matchName, readImage, type OcrRow } from '../lib/ocr'
+import { matchName, readImage, sameCaptureRow, type OcrRow } from '../lib/ocr'
 
 /**
  * 받침 유무에 따라 조사를 고른다 ('점수를' / '딜량을').
@@ -79,8 +79,8 @@ export function ScoreImport({
   function mergeRows(prev: OcrRow[], added: OcrRow[]): OcrRow[] {
     const out = [...prev]
     for (const r of added) {
-      if (r.rank !== undefined && r.score !== undefined) {
-        const same = (p: OcrRow) => p.rank === r.rank && p.score === r.score
+      if (r.score !== undefined) {
+        const same = (p: OcrRow) => prev.includes(p) && sameCaptureRow(p, r)
         if (!r.readName && !r.matched && out.some(same)) continue
         const blank = out.findIndex(p => same(p) && !p.readName && !p.matched)
         if (r.matched && blank >= 0) out.splice(blank, 1)
@@ -88,7 +88,10 @@ export function ScoreImport({
       if (r.matched) {
         const i = out.findIndex((p) => p.matched === r.matched)
         if (i >= 0) {
-          if (out[i].score !== r.score) out[i] = { ...r, ambiguous: true }
+          if (r.score === undefined) continue
+          if (out[i].score === undefined) out[i] = r
+          else if (out[i].score !== r.score) out[i] = { ...r, ambiguous: true }
+          else if (out[i].review && !r.review) out[i] = { ...r, ambiguous: out[i].ambiguous || r.ambiguous }
           continue
         }
       }
@@ -245,7 +248,8 @@ export function ScoreImport({
           <div className="ocr-bar"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
           <span className="muted">{status} {Math.round(progress * 100)}%</span>
           <p className="muted" style={{ margin: '6px 0 0', fontSize: '0.82rem' }}>
-            서버에서 읽지 못하면 이 기기에서 원본을 다시 읽어요. 같은 이미지를 서버에 다시 보내지 않아요.
+            {metric === '점수' ? '기기에서 확실히 읽은 캡처는 서버로 보내지 않아요.' :
+              '서버에서 읽지 못하면 이 기기에서 원본을 다시 읽어요.'}
           </p>
         </div>
       )}
@@ -299,6 +303,7 @@ export function ScoreImport({
                 {rows.map((r, i) => (
                   <tr key={i} className={r.matched ? '' : 'row-fail'}>
                     <td className="ocr-raw">
+                      {r.preview && <img src={r.preview} alt="원본 닉네임과 점수" className="ocr-line-preview" />}
                       {r.raw}
                       {!r.matched && r.suggestion && (
                         <em className="ocr-guess"> 혹시 {r.suggestion}?</em>
@@ -335,7 +340,7 @@ export function ScoreImport({
                         type="number"
                         className="num-tab"
                         value={r.score ?? ''}
-                        placeholder="0"
+                        placeholder={r.review ? '점수 확인' : '0'}
                         onChange={(e) => setRow(i, { score: e.target.value === '' ? undefined : Number(e.target.value) })}
                         style={{ width: 120, textAlign: 'right' }}
                       />
