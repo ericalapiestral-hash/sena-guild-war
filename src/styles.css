@@ -1301,12 +1301,22 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
 .recent-line .sec-label { min-width: 38px; font-style: normal; }
 
 /* ---- 캡처에서 점수 읽기 (OCR) ---- */
+.ocr-screen { margin-bottom: 12px; }
+.ocr-screen-actions { gap: 8px; flex-wrap: wrap; }
+.ocr-screen video {
+  width: 100%;
+  max-height: 240px;
+  margin-top: 8px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+.ocr-screen > .muted { margin: 6px 0 0; font-size: 0.85rem; }
 .ocr-drop {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 34px 20px;
+  padding: 18px 12px;
   border: 1px dashed var(--border-2);
   border-radius: var(--radius);
   background: var(--surface-2);
@@ -1314,9 +1324,8 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
   cursor: pointer;
   transition: border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
 }
-.ocr-drop:hover { border-color: var(--accent); background: var(--accent-soft); }
-.ocr-drop.busy { cursor: default; opacity: 0.6; }
-.ocr-drop-ic { font-size: 1.8rem; }
+.ocr-drop:not(:disabled):hover { border-color: var(--accent); background: var(--accent-soft); }
+.ocr-drop-compact { padding: 8px 12px; margin-bottom: 8px; }
 
 .ocr-progress { margin-top: 14px; }
 .ocr-bar { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
@@ -1336,13 +1345,42 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
 .ocr-table { max-height: 340px; overflow-y: auto; margin-top: 8px; }
 .ocr-table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
 .ocr-raw { font-size: 0.82rem; color: var(--text-2); word-break: break-all; }
-.ocr-warn {
-  display: inline-block;
-  margin-left: 6px;
-  font-style: normal;
-  font-size: 0.72rem;
-  font-weight: 700;
-  color: var(--danger);
+.ocr-table th.ocr-source { width: 38%; }
+.ocr-table .ocr-value { width: 130px; text-align: right; }
+.ocr-table .ocr-count { width: 72px; text-align: right; }
+.ocr-value input { width: 120px; text-align: right; }
+.ocr-count input { width: 60px; text-align: right; }
+@media (max-width: 600px) {
+  .ocr-table table { table-layout: fixed; }
+  .ocr-table .ocr-source { display: none; }
+  .ocr-table :is(th, td) { padding-inline: 4px; }
+  .ocr-table .ocr-value { width: 42%; }
+  .ocr-table .ocr-count { width: 52px; }
+  .ocr-table :is(input, select) { width: 100%; min-width: 0; padding-inline: 6px; }
+}
+.ocr-mode {
+  display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap;
+  margin-bottom: 12px; font-size: 0.86rem; cursor: pointer;
+}
+.ocr-mode input { width: 17px; height: 17px; margin: 0; accent-color: var(--accent); }
+.ocr-summary {
+  display: grid; gap: 5px; margin: 12px 0 8px; padding: 10px 12px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  font-size: 0.85rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.ocr-summary strong { font-size: 0.94rem; }
+.ocr-balanced { color: var(--accent-strong); }
+.ocr-mismatch, .ocr-issues, .ocr-review strong { color: var(--danger); }
+.ocr-issues { font-size: 0.86rem; margin: 8px 0; }
+.ocr-review td { background: var(--danger-soft); white-space: normal; }
+.ocr-review .row { flex-wrap: wrap; gap: 6px; }
+.ocr-review button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.ocr-unmatched { display: none; }
+@media (max-width: 600px) {
+  .ocr-mode .muted { flex-basis: 100%; margin-left: 27px; }
+  .ocr-unmatched { display: block; overflow-wrap: anywhere; font-size: 0.8rem; }
+  .ocr-table .ocr-guess { white-space: normal; overflow-wrap: anywhere; }
+  .ocr-review strong { width: 100%; }
 }
 /* ---- 최신 공략 브리핑 ---- */
 .learn-when { font-style: normal; font-weight: 400; margin-left: 8px; color: var(--text-3); font-size: 0.78rem; }
@@ -1415,24 +1453,6 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
 }
 .ocr-target-label { font-size: 0.85rem; font-weight: 600; color: var(--accent-strong); }
 
-.ocr-more {
-  margin: 2px 0 8px;
-  padding: 9px 12px;
-  border: 1.5px dashed var(--border-2);
-  border-radius: var(--radius-sm, 8px);
-  color: var(--text-2);
-  font-size: 0.85rem;
-  cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
-}
-.ocr-more:hover { border-color: var(--accent); color: var(--accent-strong); }
-.ocr-more.busy { opacity: 0.5; cursor: wait; }
-.ocr-missing {
-  margin: 0 0 8px;
-  font-size: 0.82rem;
-  color: var(--text-3);
-  word-break: keep-all;
-}
 .ocr-guess {
   font-style: normal;
   font-weight: 700;

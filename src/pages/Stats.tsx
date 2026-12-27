@@ -1353,7 +1353,7 @@ function EntryTable({
     return [...names].sort((a, b) => (val(b) ?? -Infinity) - (val(a) ?? -Infinity))
   }
 
-  function startEdit() {
+  function draftFromStored() {
     const d: Record<string, Partial<StatEntry>> = {}
     // ★ 여기는 필드를 **골라** 담는다. StatEntry 에 칸을 새로 만들면 이 목록에도 넣을 것 —
     //   빠지면 저장된 값이 편집 초안에 안 실리고, [편집]→[저장]만 눌러도 조용히 사라진다.
@@ -1362,6 +1362,11 @@ function EntryTable({
       const e = storedMap.get(name)
       if (e) d[name] = { value: e.value, mid: e.mid, midHits: e.midHits, joined: e.joined, memo: e.memo }
     }
+    return d
+  }
+
+  function startEdit() {
+    const d = draftFromStored()
     setDraft(d)
     setLocalExtra([])
     setRemovedExtra([])
@@ -1373,7 +1378,9 @@ function EntryTable({
     const list = baseNames
       .map((name) => ({ name, ...(draft[name] ?? {}) } as StatEntry))
       .filter((e) => typeof e.value === 'number' || typeof e.mid === 'number' || e.joined || (e.memo ?? '').trim())
-    onSaveAll(list)
+    // 편집 표에 나타나지 않는 외부 처리 계정은 캡처를 적용해도 기존 기록을 보존한다.
+    const kept = stored.filter(e => hiddenSet.has(e.name) && !baseNames.includes(e.name))
+    onSaveAll([...list, ...kept])
     setEditing(false)
     setLocalExtra([])
     setRemovedExtra([])
@@ -1405,13 +1412,17 @@ function EntryTable({
       ), outputActions)}
       <div className="row between" style={{ marginBottom: 8 }}>
         {heading ? <div className="cc-sec">{heading}</div> : <span />}
-        {admin && editing && (
-          <span className="row" style={{ gap: 8 }}>
-            <button className="small" onClick={() => setImporting(true)}>📷 캡처에서 읽기</button>
-            {/* 손으로 입력하면 순서를 얼려 둔 채로 두다가, 다 넣고 나서 이걸로 정렬 */}
-            <button className="small" title="지금 입력된 값 기준으로 표를 점수순으로 다시 정렬합니다"
-              onClick={() => setEditOrder(rankedNames(draft, baseNames))}>↕ 점수순 다시 정렬</button>
-            <span className="muted" role="status">편집 중</span>
+        {admin && (
+          <span className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <button className="small" onClick={() => setImporting(true)}>📷 화면에서 읽기</button>
+            {editing && (
+              <>
+                {/* 손으로 입력하면 순서를 얼려 둔 채로 두다가, 다 넣고 나서 이걸로 정렬 */}
+                <button className="small" title="지금 입력된 값 기준으로 표를 점수순으로 다시 정렬합니다"
+                  onClick={() => setEditOrder(rankedNames(draft, baseNames))}>↕ 점수순 다시 정렬</button>
+                <span className="muted" role="status">편집 중</span>
+              </>
+            )}
           </span>
         )}
       </div>
@@ -1426,7 +1437,7 @@ function EntryTable({
           targets={showMid ? [{ key: 'mid', label: '중간집계' }, { key: 'value', label: finalLabel }] : undefined}
           onClose={() => setImporting(false)}
           onApply={(values, target) => {
-            const next = { ...draft }
+            const next = editing ? { ...draft } : draftFromStored()
             for (const { name, value, count } of values) {
               next[name] = target === 'mid'
                 // ★ 중간집계와 친 횟수는 같은 캡처에서 나온 짝이라 같이 갈아 끼운다.
@@ -1436,6 +1447,7 @@ function EntryTable({
                 : { ...next[name], value }
             }
             setDraft(next)
+            setEditing(true)
             // 캡처를 넣었으면 순위가 확 바뀐다 — 이때는 표 순서를 새로 잡아 준다
             setEditOrder(rankedNames(next, baseNames))
           }}
