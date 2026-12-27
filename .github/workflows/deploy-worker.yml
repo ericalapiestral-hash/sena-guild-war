@@ -1,0 +1,61 @@
+name: Cloudflare Worker 배포
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sena-guild-search-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'ericalapiestral-hash/sena-guild-war' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      WRANGLER_HIDE_BANNER: "true"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: 판독 테스트 및 배포 파일 검사
+        run: |
+          node --test worker/ocr-test.mjs worker/ocr-client-test.mjs
+          npm install --prefix "$RUNNER_TEMP/worker-tools" --no-audit --no-fund --ignore-scripts wrangler@4.177.0
+          "$RUNNER_TEMP/worker-tools/node_modules/.bin/wrangler" deploy --config worker/wrangler.toml --dry-run
+
+      - name: 기존 Worker 확인 후 배포 및 활성 버전 확인
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+            echo "::error::저장소의 Actions secrets에 CLOUDFLARE_API_TOKEN을 등록하세요."
+            exit 1
+          fi
+          if [[ -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            unset CLOUDFLARE_ACCOUNT_ID
+          fi
+          wrangler="$RUNNER_TEMP/worker-tools/node_modules/.bin/wrangler"
+          name=sena-guild-search
+          "$wrangler" deployments status --name "$name" --json | jq -e '.versions | length == 1 and .[0].percentage == 100' >/dev/null
+          "$wrangler" deploy --name "$name" --keep-vars --strict --message "master $GITHUB_SHA" | tee "$RUNNER_TEMP/worker-deploy.log"
+          version=$(sed -nE 's/.*Current Version ID: ([0-9a-f-]{36}).*/\1/p' "$RUNNER_TEMP/worker-deploy.log")
+          test -n "$version"
+          for delay in 0 3 6; do
+            sleep "$delay"
+            if "$wrangler" deployments status --name "$name" --json | jq -e --arg id "$version" 'any(.versions[]; .version_id == $id and .percentage == 100)' >/dev/null; then
+              echo "활성 버전 $version (100%)"
+              exit 0
+            fi
+          done
+          echo "::error::배포 요청 후 운영 버전 일치를 확인하지 못했습니다."
+          exit 1
