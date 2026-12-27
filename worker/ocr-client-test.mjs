@@ -1,6 +1,7 @@
 // node --test worker/ocr-client-test.mjs (Node 22.18 이상)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createRowTracker, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
 import { compareReadings, mergeReadings, matchName, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
@@ -53,4 +54,76 @@ test('이미 하단을 잘라낸 순위표는 중간 한 줄이 안 읽혔어도
   const data = [1, 2, 3, 5].map(rank => ({ name: '길드원' + rank, rank, score: 8000 - rank }))
   const list = readServerRows(data, data.map(r => r.name), 5)
   assert.deepEqual(list.map(r => r.rank), [1, 2, 3, 5])
+})
+
+test('화면 공유는 30위가 보여도 비어 있는 17위와 중복된 27위를 구분한다', () => {
+  const data = Array.from({ length: 30 }, (_, i) => row('멤버' + i, 29 - i, i + 1))
+  const partial = [...data.filter(r => r.rank !== 17), data[26], row('추가', 0, 31)]
+  const scan = scanProgress(partial)
+  assert.equal(scan.complete, false)
+  assert.equal(scan.count, 29)
+  assert.deepEqual(scan.gaps, [17])
+  assert.equal(scanProgress([...partial, data[16]]).complete, true)
+  assert.equal(scanProgress([...partial, { ...data[16], score: undefined }]).complete, false)
+  assert.equal(scanProgress([...partial, { ...data[26], rank: 17 }]).complete, false)
+})
+
+test('순위가 없는 브라우저 판독은 길드원 30명이 중복 없이 확인되어야 종료한다', () => {
+  const data = Array.from({ length: 30 }, (_, i) => row('멤버' + i, 29 - i, undefined))
+  assert.equal(scanProgress(data).complete, true)
+  assert.equal(scanProgress([...data.slice(1), data[26]]).complete, false)
+  assert.equal(scanProgress([...data.slice(1), { ...data[0], matched: undefined }]).complete, false)
+})
+
+test('동일한 닉네임과 점수를 나중에 순위까지 판독하면 순위를 보완한다', () => {
+  const a = row('새벽별', 321, undefined)
+  const b = row('새벽별', 321, 17)
+  assert.equal(mergeReadings([a], [b])[0].rank, 17)
+  assert.equal(mergeReadings([b], [a])[0].rank, 17)
+})
+
+test('잘린 첫 줄 자리를 목록 밖 고정 순위가 대신 채우지 않는다', () => {
+  const data = [6, 7, 8, 9, 27].map(rank => ({ name: '길드원' + rank, rank, score: 50000 - rank }))
+  assert.deepEqual(readServerRows(data, data.map(r => r.name), 5).map(r => r.rank), [6, 7, 8, 9])
+})
+
+test('판독 도중 브라우저로 전환돼도 서로 다른 30명을 대조하면 종료한다', () => {
+  const data = Array.from({ length: 30 }, (_, i) => row('멤버' + i, 29 - i, i < 15 ? i + 1 : undefined))
+  assert.equal(scanProgress(data).complete, true)
+  assert.equal(scanProgress(data.slice(0, 29)).complete, false)
+  data[14].rank = 16
+  assert.equal(scanProgress(data).complete, false)
+})
+
+test('자동 판독은 움직이는 중에도 새 구간을 골라내고 정지한 같은 화면은 반복 요청하지 않는다', () => {
+  const track = createRowTracker()
+  const view = n => Array.from({ length: 5 }, (_, i) => {
+    const ink = new Uint16Array(40)
+    ink[n + i] = 900
+    return ink
+  })
+  const first = track(view(1), 0)
+  assert.ok(first)
+  assert.ok(!track(view(1), 100))
+  assert.ok(!track(view(2), 200))
+  assert.ok(track(view(4), 300))
+  assert.ok(!track(view(5), 400))
+  assert.ok(track(view(5), 710))
+  assert.ok(!track(view(5), 1100))
+  assert.ok(!track(view(1), 1200))
+  first.release()
+  assert.ok(track(view(1), 1600))
+})
+
+test('점수 열은 밝은 표와 어두운 표 모두 감지하고 빈 창에서는 전송하지 않는다', () => {
+  for (const background of [0, 255]) {
+    const pixels = new Uint8ClampedArray(288 * 216 * 4).fill(background)
+    assert.equal(visibleRows(pixels).length, 0)
+    for (const center of [24, 69, 114, 159, 204]) {
+      for (let y = center - 5; y < center + 5; y++) {
+        for (let x = 210; x < 280; x += 5) pixels[(y * 288 + x) * 4 + 1] = 255 - background
+      }
+    }
+    assert.equal(visibleRows(pixels).length, 5)
+  }
 })

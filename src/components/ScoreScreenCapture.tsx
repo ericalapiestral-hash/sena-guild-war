@@ -1,180 +1,200 @@
 import { useEffect, useRef, useState } from 'react'
+import { mergeReadings, type OcrBatch, type OcrRow } from '../lib/ocr'
+import { createScrollSampler, LAST_RANK, scanProgress } from '../lib/rankingScan'
 
-const MAX_FRAMES = 12
-
-/** 닉네임과 점수 열이 바뀐 정도. 좌측 애니메이션, 상단 알림, 하단 본인 행은 비교에서 뺀다. */
-function changed(a: Uint8ClampedArray, b: Uint8ClampedArray) {
-  let count = 0
-  for (let i = 0; i < a.length; i += 4) {
-    if (Math.abs(a[i + 1] - b[i + 1]) > 30) count++
-  }
-  return count > (a.length / 4) * 0.012
-}
+type ReadFrame = (file: Blob, signal: AbortSignal, batch: OcrBatch) => Promise<OcrRow[]>
 
 async function frameOf(video: HTMLVideoElement) {
-  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return null
   const canvas = document.createElement('canvas')
   const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight))
   canvas.width = Math.round(video.videoWidth * scale)
   canvas.height = Math.round(video.videoHeight * scale)
   const context = canvas.getContext('2d')
-  if (!context) return null
+  if (!context) throw new Error('캡처 실패')
   context.drawImage(video, 0, 0, canvas.width, canvas.height)
-  return new Promise<Blob | null>(resolve => canvas.toBlob(resolve))
+  return new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('캡처 실패')), 'image/jpeg', 0.96))
 }
 
-export function ScoreScreenCapture({ busy, onRead }: {
+// 판독이 몇 초씩 걸려도 그 사이에 지나가는 행은 계속 수집한다.
+// 한 번에 한 장씩 보내고 완료·중지 시 남은 대기열과 진행 중인 요청을 모두 취소한다.
+function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: OcrRow[], read: ReadFrame,
+  onRows: (rows: OcrRow[]) => void, onPending: (count: number) => void, finish: (reason: string) => void) {
+  const sampler = createScrollSampler()
+  const batch: OcrBatch = {}
+  const queue: Array<{ file: Blob; count: number; release: () => void }> = []
+  let merged = initial
+  let reading = false
+  let capturing = false
+  let failures = 0
+  let lastCapture = performance.now()
+
+  async function drain() {
+    if (reading) return
+    reading = true
+    try {
+      while (!signal.aborted && queue.length) {
+        const item = queue.shift()!
+        const added = await read(item.file, signal, batch).catch(() => [])
+        if (signal.aborted) return
+        if (added.length) {
+          failures = 0
+          merged = mergeReadings(merged, added)
+          onRows(merged)
+          if (scanProgress(merged).complete) {
+            finish('complete')
+            return
+          }
+        } else if (++failures >= 3) {
+          finish('순위표를 읽지 못해 공유를 종료했어요. 닉네임과 점수가 보이는 게임 창을 선택해 주세요.')
+          return
+        }
+        // 덜 읽힌 구간은 다시 스크롤해 보완할 수 있게 한다.
+        if (added.length < item.count) item.release()
+        onPending(queue.length)
+      }
+    } finally {
+      reading = false
+      if (signal.aborted) await batch.worker?.terminate().catch(() => {})
+    }
+  }
+
+  const tick = async () => {
+    if (capturing || signal.aborted) return
+    const now = performance.now()
+    if (!reading && now - lastCapture > 120_000) {
+      finish('2분 동안 새 순위가 없어 공유를 종료했어요. 읽은 결과는 유지됩니다.')
+      return
+    }
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return
+    try {
+      const frame = sampler(video, now)
+      if (!frame) return
+      capturing = true
+      const file = await frameOf(video)
+      if (signal.aborted) return
+      // 빠르게 여러 번 왕복하더라도 마지막 화면을 담을 자리를 남긴다.
+      if (queue.length >= 15) queue.pop()?.release()
+      queue.push({ file, ...frame })
+      lastCapture = now
+      onPending(queue.length + Number(reading))
+      void drain()
+    } catch {
+      if (!signal.aborted) finish('게임 창을 읽을 수 없어 공유를 종료했어요. 다시 연결해 주세요.')
+    } finally {
+      capturing = false
+    }
+  }
+  video.addEventListener('loadeddata', tick, { once: true, signal })
+  const timer = window.setInterval(tick, 100)
+  signal.addEventListener('abort', () => {
+    window.clearInterval(timer)
+    queue.length = 0
+    if (!reading) void batch.worker?.terminate().catch(() => {})
+  }, { once: true })
+  void tick()
+}
+
+export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
   busy: boolean
-  onRead: (images: Blob[]) => Promise<void>
+  rows: OcrRow[]
+  onRead: ReadFrame
+  onRows: (rows: OcrRow[]) => void
+  onActive: (active: boolean) => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
-  const streamRef = useRef<MediaStream | null>(null)
+  const session = useRef<AbortController | null>(null)
   const [phase, setPhase] = useState<'idle' | 'connecting' | 'sharing'>('idle')
-  const [reading, setReading] = useState(false)
-  const [collecting, setCollecting] = useState(false)
-  const [frames, setFrames] = useState<Blob[]>([])
-  const [error, setError] = useState('')
+  const [pending, setPending] = useState(0)
+  const [message, setMessage] = useState('')
+  const progress = scanProgress(rows)
+  useEffect(() => () => session.current?.abort(), [])
 
-  useEffect(() => () => {
-    streamRef.current?.getTracks().forEach(track => track.stop())
-    streamRef.current = null
-  }, [])
-
-  function stopSharing() {
-    streamRef.current?.getTracks().forEach(track => track.stop())
-    streamRef.current = null
-    if (videoRef.current) videoRef.current.srcObject = null
-    setCollecting(false)
+  function stop(reason: string) {
+    session.current?.abort()
+    session.current = null
+    setPending(0)
     setPhase('idle')
-    setError('')
+    onActive(false)
+    setMessage(reason)
   }
 
   async function startSharing() {
-    setError('')
+    if (session.current || busy) return
+    const controller = new AbortController()
+    session.current = controller
+    const { signal } = controller
+    setMessage('')
     setPhase('connecting')
+    onActive(true)
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { displaySurface: 'window' },
-        audio: false,
+        video: { displaySurface: 'window' }, audio: false,
       })
       const video = videoRef.current
-      if (!video) {
+      if (!video || signal.aborted) {
         stream.getTracks().forEach(track => track.stop())
         return
       }
-      streamRef.current = stream
-      stream.getVideoTracks()[0].addEventListener('ended', () => {
-        if (streamRef.current === stream) stopSharing()
+      signal.addEventListener('abort', () => {
+        stream.getTracks().forEach(track => track.stop())
+        video.srcObject = null
       }, { once: true })
+      stream.getVideoTracks()[0].addEventListener('ended', () => stop('stopped'), { once: true, signal })
       video.srcObject = stream
       setPhase('sharing')
+      watchRanking(video, signal, rows, onRead, onRows, setPending, stop)
     } catch (err) {
-      if (!videoRef.current) return
-      stopSharing()
-      setError(err instanceof DOMException && err.name === 'NotAllowedError'
+      if (signal.aborted) return
+      stop(err instanceof DOMException && err.name === 'NotAllowedError'
         ? '창 공유가 허용되지 않았어요. 다시 연결하거나 스크린샷을 골라주세요.'
         : '게임 창을 연결하지 못했어요. 스크린샷을 골라 읽을 수 있어요.')
     }
   }
 
-  async function readFrame() {
-    const video = videoRef.current
-    const stream = streamRef.current
-    if (!video || !stream) return
-    setError('')
-    setReading(true)
-    try {
-      const image = await frameOf(video)
-      if (!image) throw new Error('Empty frame')
-      if (streamRef.current === stream) await onRead([image])
-    } catch {
-      setError('미리보기에 순위표가 보이면 다시 눌러주세요.')
-    } finally {
-      setReading(false)
-    }
-  }
-
-  // 연속 캡처는 로컬에만 모은다. 스크롤 중에는 멈추고 같은 구간을 지나도 한 번만 담는다.
-  useEffect(() => {
-    const video = videoRef.current
-    if (!collecting || !video) return
-    const canvas = document.createElement('canvas')
-    canvas.width = 192
-    canvas.height = 144
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    if (!ctx) {
-      setCollecting(false)
-      setError('연속 캡처를 시작할 수 없어요.')
-      return
-    }
-    const captured: Uint8ClampedArray[] = []
-    let previous: Uint8ClampedArray | undefined
-    let stable = 0
-    let saving = false
-    let active = true
-    const timer = window.setInterval(async () => {
-      if (saving || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
-      try {
-        const w = video.videoWidth
-        const h = video.videoHeight
-        ctx.drawImage(video, w * 0.55, h * 0.24, w * 0.35, h * 0.48, 0, 0, canvas.width, canvas.height)
-        const sample = ctx.getImageData(0, 0, canvas.width, canvas.height).data
-        stable = previous && !changed(previous, sample) ? stable + 1 : 0
-        previous = sample
-        if (stable < 2 || captured.some(prior => !changed(prior, sample))) return
-        saving = true
-        const frame = await frameOf(video)
-        if (!active || !frame) return
-        captured.push(sample)
-        setFrames(prev => [...prev, frame])
-        if (captured.length >= MAX_FRAMES) setCollecting(false)
-      } catch {
-        setError('연속 캡처가 멈췄어요. 모은 화면은 아래에서 읽을 수 있어요.')
-        setCollecting(false)
-      } finally {
-        saving = false
-      }
-    }, 350)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-    }
-  }, [collecting])
-
   if (!navigator.mediaDevices?.getDisplayMedia) return null
-
+  const active = phase !== 'idle'
+  const finished = message === 'complete' && progress.complete
   return (
     <div className="ocr-screen">
-      <div className="row ocr-screen-actions">
-        {collecting || frames.length > 0 ? (
-          <>
-            <button type="button" className="primary" disabled={busy || !frames.length} onClick={() => {
-              setCollecting(false)
-              void onRead(frames)
-              setFrames([])
-            }}>{frames.length}장 읽기</button>
-            <button type="button" onClick={() => { setCollecting(false); setFrames([]) }}>캡처 취소</button>
-          </>
-        ) : phase === 'sharing' ? (
-          <>
-            <button type="button" className="primary" disabled={busy || reading} onClick={() => void readFrame()}>현재 화면 읽기</button>
-            <button type="button" disabled={busy || reading} onClick={() => { setError(''); setCollecting(true) }}>연속 캡처</button>
-          </>
-        ) : (
-          <button type="button" disabled={busy || phase === 'connecting'} onClick={() => void startSharing()}>
-            {phase === 'connecting' ? '공유할 창 선택 중…' : '게임 창 공유'}
+      {active ? (
+        <>
+          <div className="row between ocr-screen-actions">
+            <strong role="status">{phase === 'connecting' ? '공유할 게임 창 선택 중…'
+              : `자동 판독 중 · ${progress.count} / ${LAST_RANK}`}</strong>
+            <button type="button" onClick={() => stop('stopped')}>읽기 종료</button>
+          </div>
+          <div className="ocr-bar"><i style={{ width: `${progress.count / LAST_RANK * 100}%` }} /></div>
+          {phase === 'sharing' && <>
+            <p className="muted">
+              {pending ? `${pending}장 처리 중 · ` : ''}
+              {progress.gaps.length ? `빠진 순위 ${progress.gaps.join(', ')}위 구간을 다시 보여 주세요.`
+                : '순위표를 천천히 내리세요. 1~30위를 모두 읽으면 공유가 종료됩니다.'}
+            </p>
+            {progress.numbered && <div className="ocr-rank-grid" aria-label="읽은 순위">
+              {Array.from({ length: LAST_RANK }, (_, i) => i + 1).map(rank => (
+                <span key={rank} className={progress.ranks.has(rank) ? 'done' : progress.gaps.includes(rank) ? 'gap' : ''}>
+                  {rank}
+                </span>
+              ))}
+            </div>}
+          </>}
+        </>
+      ) : finished ? (
+        <strong role="status" className="ocr-balanced">
+          {progress.ranks.size === LAST_RANK ? '1~30위' : '30명'} 판독 완료 · 화면 공유를 종료했어요.
+        </strong>
+      ) : !progress.complete && (
+        <>
+          <button type="button" className="primary" disabled={busy} onClick={() => void startSharing()}>
+            {progress.count ? '게임 창 공유로 이어 읽기' : '게임 창 공유 · 자동 판독'}
           </button>
-        )}
-        {phase === 'sharing' && <button type="button" onClick={stopSharing}>공유 끄기</button>}
-      </div>
+          <p className="muted">게임 창만 선택해 주세요. 공유 즉시 순위표 화면을 서버로 보내 판독합니다. 1위부터 천천히 내리면 30위까지 읽고 자동으로 종료합니다.</p>
+          {message === 'stopped' && progress.count > 0 && <p className="muted" role="status">판독을 멈췄어요. {progress.count}명까지 읽었습니다.</p>}
+          {message && message !== 'complete' && message !== 'stopped' && <p className="ocr-error" role="status">{message}</p>}
+        </>
+      )}
       <video ref={videoRef} autoPlay muted playsInline hidden={phase !== 'sharing'} aria-label="공유 중인 창 미리보기" />
-      <p className="muted" role="status">
-        {collecting ? `목록을 내리면서 한 화면씩 1초간 멈추세요. 최대 ${MAX_FRAMES}장을 모아 읽기 버튼으로 전송합니다.`
-          : frames.length ? `캡처한 ${frames.length}장이 대기 중입니다.`
-          : phase === 'sharing' ? '여러 화면을 모으려면 연속 캡처를 시작하세요.'
-          : 'PC에서는 게임 창을 공유해 순위표를 읽을 수 있어요.'}
-      </p>
-      {error && <p className="ocr-error" role="status">{error}</p>}
     </div>
   )
 }

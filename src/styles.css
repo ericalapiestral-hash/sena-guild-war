@@ -1302,7 +1302,27 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
 
 /* ---- 캡처에서 점수 읽기 (OCR) ---- */
 .ocr-screen { margin-bottom: 12px; }
-.ocr-screen-actions { gap: 8px; flex-wrap: wrap; }
+.ocr-screen-actions { gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-variant-numeric: tabular-nums; }
+.ocr-rank-grid {
+  display: grid;
+  grid-template-columns: repeat(15, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 10px;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.ocr-rank-grid span {
+  text-align: center;
+  padding-block: 4px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-3);
+}
+.ocr-rank-grid .done { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-strong); }
+.ocr-rank-grid .gap { background: var(--danger-soft); border: 1px dashed var(--danger); color: var(--danger); }
+@media (max-width: 600px) {
+  .ocr-rank-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }
+}
 .ocr-screen video {
   width: 100%;
   max-height: 240px;

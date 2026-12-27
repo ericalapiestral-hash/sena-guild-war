@@ -558,7 +558,11 @@ export function readServerRows(values: ServerRow[], roster: string[], cardCount?
   }
   // 스크롤 고정행은 두 판독에서 서로 다르게 보일 수 있다. 비교 전에 각각 뺀다.
   // 고정행을 이미 잘라낸 화면은 중간 순위가 빠져도 정상적인 마지막 행을 보존한다.
-  const list = cardCount && rows.length <= cardCount ? rows : dropPinnedSelfRow(rows)
+  const firstRank = rows.find(row => row.rank)?.rank
+  const lastRank = rows[rows.length - 1]?.rank
+  const fits = cardCount && rows.length <= cardCount && (!firstRank || !lastRank ||
+    (lastRank >= firstRank && lastRank - firstRank < cardCount))
+  const list = fits ? rows : dropPinnedSelfRow(rows)
   const hit = list.filter(r => r.matched).length
   if (list.length >= 3 && hit / list.length < 0.4) return []
   return list
@@ -578,9 +582,9 @@ function combine(a: OcrRow, b: OcrRow): OcrRow {
     }
   }
   if (sameReading(a, b) && alternatives.length === (a.alternatives?.length ?? 0)) {
-    if (a.reviewed || a.issue) return a
-    if (b.issue) return b
-    return a.confidence >= b.confidence ? a : b
+    const best = a.reviewed || a.issue ? a : b.issue || b.confidence > a.confidence ? b : a
+    const rank = a.rank ?? b.rank
+    return best.rank === rank ? best : { ...best, rank }
   }
   return { ...a, alternatives, issue: '판독값이 달라요', reviewed: false }
 }

@@ -63,6 +63,7 @@ export function ScoreImport({
   const current = captures[selected ?? captures.length - 1]
   const [imgUrl, setImgUrl] = useState('')
   const [busy, setBusy] = useState(false)
+  const [scanning, setScanning] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState('')
   const [rows, setRows] = useState<OcrRow[] | null>(null)
@@ -89,9 +90,31 @@ export function ScoreImport({
   const extras = extraNames ?? []
   const candidates = extras.length ? [...roster, ...extras] : roster
 
+  function recordCapture(file: Blob, result: Awaited<ReturnType<typeof readImage>>) {
+    const first = result.rows[0]
+    const last = result.rows[result.rows.length - 1]
+    const label = first.rank && last.rank ? `${first.rank}~${last.rank}위`
+      : [first.readName, last.readName].filter(Boolean).join(' ~ ')
+    setSelected(undefined)
+    setCaptures(prev => [...prev, { file, label, text: result.text }])
+    setSources(prev => [...prev, result.source])
+    if (result.guildScores?.length) {
+      setGuildScores(prev => [...new Set([...prev, ...result.guildScores!])])
+    }
+  }
+
+  async function readScreen(file: Blob, signal: AbortSignal, batch: OcrBatch) {
+    const result = await readImage(file, candidates, undefined, metric, {
+      mode: verify ? 'verify' : 'single', signal, batch,
+    })
+    if (signal.aborted || !result.rows.length) return []
+    recordCapture(file, result)
+    return result.rows
+  }
+
   // 한 번에 한 장만 메모리에 풀고 업로드한다. 창을 닫으면 남은 장과 브라우저 재시도도 취소한다.
   async function runMany(files: Blob[]) {
-    if (running.current) return
+    if (running.current || scanning) return
     const images = files.filter(file => file.type.startsWith('image/'))
     if (!images.length) return
     const controller = new AbortController()
@@ -128,16 +151,7 @@ export function ScoreImport({
             failures.push(i + 1)
             continue
           }
-          const first = result.rows[0]
-          const last = result.rows[result.rows.length - 1]
-          const label = first.rank && last.rank ? `${first.rank}~${last.rank}위`
-            : [first.readName, last.readName].filter(Boolean).join(' ~ ')
-          setSelected(undefined)
-          setCaptures(prev => [...prev, { file, label, text: result.text }])
-          setSources(prev => [...prev, result.source])
-          if (result.guildScores?.length) {
-            setGuildScores(prev => [...new Set([...prev, ...result.guildScores!])])
-          }
+          recordCapture(file, result)
           setRows(prev => mergeReadings(prev ?? [], result.rows))
         } catch {
           if (signal.aborted) return
@@ -208,7 +222,7 @@ export function ScoreImport({
           <button onClick={onClose}>취소</button>
           <button
             className="primary"
-            disabled={busy || pending > 0 || applicable.length === 0}
+            disabled={busy || scanning || pending > 0 || applicable.length === 0}
             onClick={() => {
               onApply(applicable.map((r) => ({ name: r.matched!, value: r.score!, count: r.count })), target)
               onClose()
@@ -229,6 +243,7 @@ export function ScoreImport({
             {targets.map((t) => (
               <button
                 key={t.key}
+                disabled={scanning}
                 className={`small ${target === t.key ? 'primary' : ''}`}
                 onClick={() => setTarget(t.key)}
               >
@@ -240,12 +255,20 @@ export function ScoreImport({
       )}
 
       <label className="ocr-mode">
-        <input type="checkbox" checked={verify} disabled={busy} onChange={e => setVerify(e.target.checked)} />
+        <input type="checkbox" checked={verify} disabled={busy || scanning} onChange={e => setVerify(e.target.checked)} />
         <strong>AI 교차 확인</strong>
         <span className="muted">{verify ? '두 모델이 따로 읽어요 · 장당 2회' : '빠른 판독 · 장당 1회'}</span>
       </label>
 
-      <ScoreScreenCapture busy={busy} onRead={runMany} />
+      <ScoreScreenCapture busy={busy} rows={all} onRead={readScreen} onRows={setRows}
+        onActive={active => {
+          setScanning(active)
+          if (active) {
+            setError('')
+            setOnlyReview(false)
+          }
+        }}
+      />
 
       <input
         ref={fileRef}
@@ -260,7 +283,7 @@ export function ScoreImport({
         }}
       />
 
-      <button
+      {!scanning && <button
         type="button"
         className={`ocr-drop w-full ${hasRows ? 'ocr-drop-compact' : ''}`}
         disabled={busy}
@@ -273,7 +296,7 @@ export function ScoreImport({
       >
         <strong>{hasRows ? '스크린샷 더 선택' : '스크린샷 선택'}</strong>
         <span className="muted">여러 장 선택 · 끌어놓기 · 붙여넣기</span>
-      </button>
+      </button>}
 
       {busy && (
         <div className="ocr-progress">
@@ -284,7 +307,7 @@ export function ScoreImport({
 
       {error && <p className="ocr-error">{error}</p>}
 
-      {current && rows && (
+      {!scanning && current && rows && (
         <details className="fdetails">
           <summary>캡처 원본 보기 · {captures.length}장</summary>
           {captures.length > 1 && (
@@ -297,7 +320,7 @@ export function ScoreImport({
         </details>
       )}
 
-      {rows && rows.length > 0 && (
+      {!scanning && rows && rows.length > 0 && (
         <>
           <div className="ocr-summary" aria-live="polite">
             <div className="row between">
