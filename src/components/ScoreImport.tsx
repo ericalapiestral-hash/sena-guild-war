@@ -1,29 +1,15 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Modal } from './Modal'
-import { ScoreScreenCapture } from './ScoreScreenCapture'
-import { matchName, MAX_PARALLEL_READS, mergeReadings, mergeScreenRows, rankWarnings, readImage, OcrBatch, type OcrRow, type OcrSource } from '../lib/ocr'
+import { matchName, readImage, type OcrRow } from '../lib/ocr'
 
-const sourceNames: Record<OcrSource, string> = {
-  dual: 'AI 교차 판독',
-  single: 'AI 빠른 판독',
-  fallback: '한 모델만 판독',
-  limit: '잔여 한도 1회로 단일 판독',
-  local: '브라우저 판독',
-  instant: '기기 즉시 판독',
-}
-
-function invalidValue(row: OcrRow, withCount: boolean) {
-  if (!Number.isSafeInteger(row.score) || row.score! < 0) return '0 이상의 정수를 입력하세요'
-  if (withCount && row.count !== undefined && (!Number.isInteger(row.count) || row.count < 1 || row.count > 999)) {
-    return '횟수는 1~999 사이로 입력하세요'
-  }
-}
-
-function reviewReason(row: OcrRow, warnings: Set<OcrRow>) {
-  if (!row.matched || row.reviewed) return
-  if (row.issue) return row.issue
-  if (row.ambiguous || row.confidence < 1) return '비슷한 닉네임이에요'
-  if (warnings.has(row)) return '순위와 수치가 맞지 않아요'
+/**
+ * 받침 유무에 따라 조사를 고른다 ('점수를' / '딜량을').
+ * 한글 음절은 U+AC00부터 28개 종성 단위로 배열돼 있어, 나머지가 0이면 받침이 없다.
+ */
+function josa(word: string, withFinal: string, withoutFinal: string): string {
+  const c = word.charCodeAt(word.length - 1)
+  const hangul = c >= 0xac00 && c <= 0xd7a3
+  return hangul && (c - 0xac00) % 28 !== 0 ? withFinal : withoutFinal
 }
 
 /**
@@ -59,15 +45,12 @@ export function ScoreImport({
   onApply: (values: Array<{ name: string; value: number; count?: number }>, target: string) => void
   onClose: () => void
 }) {
-  const [captures, setCaptures] = useState<Array<{ file: Blob; label: string; text: string }>>([])
-  const [selected, setSelected] = useState<number>()
-  const current = captures[selected ?? captures.length - 1]
-  const [imgUrl, setImgUrl] = useState('')
+  const [imgUrl, setImgUrl] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [scanning, setScanning] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState('')
   const [rows, setRows] = useState<OcrRow[] | null>(null)
+  const [rawText, setRawText] = useState('')
   const [error, setError] = useState('')
   const [showRaw, setShowRaw] = useState(false)
   const [target, setTarget] = useState(targets?.[0]?.key ?? 'value')
@@ -75,131 +58,72 @@ export function ScoreImport({
   // 붙여넣기 리스너는 한 번만 등록되므로, 최신 값을 ref로 건네준다.
   // (예전엔 첫 렌더의 roster를 붙잡아 붙여넣기와 드롭이 다른 결과를 냈다)
   const runRef = useRef<(f: Blob) => Promise<void>>()
-  const running = useRef<AbortController | null>(null)
-  const [verify, setVerify] = useState(true)
-  const [sources, setSources] = useState<OcrSource[]>([])
-  const [guildScores, setGuildScores] = useState<number[]>([])
-  const [onlyReview, setOnlyReview] = useState(false)
-  useEffect(() => () => running.current?.abort(), [])
-  useEffect(() => {
-    if (!current) return
-    const url = URL.createObjectURL(current.file)
-    setImgUrl(url)
-    return () => URL.revokeObjectURL(url)
-  }, [current])
+  const busyRef = useRef(false)
 
+  // 미리보기 URL 정리
+  useEffect(() => () => { if (imgUrl) URL.revokeObjectURL(imgUrl) }, [imgUrl])
+
+  /** 이름을 붙여볼 후보 전체 (명단 + 외부 처리한 계정) */
   const extras = extraNames ?? []
   const candidates = extras.length ? [...roster, ...extras] : roster
 
-  function recordCapture(file: Blob, result: Awaited<ReturnType<typeof readImage>>, replace = -1) {
-    const first = result.rows[0]
-    const last = result.rows[result.rows.length - 1]
-    const label = first.rank && last.rank ? `${first.rank}~${last.rank}위`
-      : [first.readName, last.readName].filter(Boolean).join(' ~ ')
-    setSelected(undefined)
-    if (replace < 0) {
-      setCaptures(prev => [...prev, { file, label, text: result.text }])
-      setSources(prev => [...prev, result.source])
-    } else {
-      setCaptures(prev => prev.map((c, i) => i === replace ? { ...c, text: c.text + '\n\n재검사\n' + result.text } : c))
-      setSources(prev => prev.map((source, i) => i === replace ? result.source : source))
-    }
-    if (result.guildScores?.length) {
-      setGuildScores(prev => [...new Set([...prev, ...result.guildScores!])])
-    }
-  }
-
-  async function readScreen(file: Blob, signal: AbortSignal, batch: OcrBatch) {
-    const result = await readImage(file, candidates, undefined, metric, {
-      mode: verify ? 'verify' : 'single', signal, batch,
-    })
-    if (signal.aborted || !result.rows.length) return []
-    recordCapture(file, result)
-    return result.rows
-  }
-
-  // 원본은 한 장씩 준비하고 서버 판독은 겹쳐 진행한다. 비교·미리보기 순서는 파일 선택 순서를 따른다.
-  async function runMany(files: Blob[], recheck = false) {
-    if (running.current || scanning) return
-    const images = files.filter(file => file.type.startsWith('image/'))
-    if (!images.length) return
-    const controller = new AbortController()
-    running.current = controller
-    const { signal } = controller
-    const failures: number[] = []
-    const seen = new Set<string>()
-    const batch = new OcrBatch(signal)
-    const active = new Set<Promise<void>>()
-    const results: Awaited<ReturnType<typeof readImage>>[] = []
-    const fractions = images.map(() => 0)
-    function update(i: number, fraction: number, message: string) {
-      if (signal.aborted) return
-      fractions[i] = Math.max(fractions[i], fraction)
-      setProgress(fractions.reduce((sum, n) => sum + n, 0) / images.length)
-      setStatus(images.length === 1 ? message
-        : `${fractions.filter(n => n === 1).length}/${images.length}장 완료 · ${message}`)
-    }
-    async function readOne(i: number) {
-      try {
-        const result = await readImage(images[i], candidates, p => update(i, p.progress, p.status),
-          metric, { mode: verify ? 'verify' : 'single', signal, batch })
-        if (result.rows.length) results[i] = result
-        else failures.push(i + 1)
-      } catch {
-        failures.push(i + 1)
-      } finally {
-        update(i, 1, '판독 중')
-      }
-    }
-    setBusy(true)
-    setError('')
-    setOnlyReview(false)
-    try {
-      for (const [i, file] of images.entries()) {
-        if (active.size >= MAX_PARALLEL_READS) await Promise.race(active)
-        if (signal.aborted) return
-        update(i, 0, '준비 중')
-        try {
-          // 파일명이 다른 동일 캡처도 한 묶음에서 한 번만 읽는다.
-          if (images.length > 1 && crypto.subtle) {
-            const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
-            const key = new Uint8Array(digest).join('.')
-            if (seen.has(key)) {
-              update(i, 1, '중복 제외')
-              continue
-            }
-            seen.add(key)
-          }
-          if (signal.aborted) return
-          const task = readOne(i).finally(() => active.delete(task))
-          active.add(task)
-        } catch {
-          failures.push(i + 1)
-          update(i, 1, '판독 중')
+  /**
+   * 새로 읽은 행들을 기존 표에 합친다. 30명이 한 화면에 다 안 나와서
+   * 스크롤하며 여러 장을 찍는 게 기본 사용법이다.
+   * - 같은 사람이 두 장에 겹치면: 점수가 같으면 그대로, 다르면 새 값으로
+   *   바꾸되 '확인 필요'를 붙인다 (조용히 덮어쓰지 않게)
+   * - 이름을 못 붙인 줄은 그대로 쌓아 사람이 고르게 둔다
+   */
+  function mergeRows(prev: OcrRow[], added: OcrRow[]): OcrRow[] {
+    const out = [...prev]
+    for (const r of added) {
+      if (r.matched) {
+        const i = out.findIndex((p) => p.matched === r.matched)
+        if (i >= 0) {
+          if (out[i].score !== r.score) out[i] = { ...r, ambiguous: true }
+          continue
         }
       }
-      await Promise.all(active)
-      if (signal.aborted) return
-      results.forEach((result, i) => {
-        recordCapture(images[i], result, recheck ? captures.findIndex(c => c.file === images[i]) : -1)
-        const merge = recheck ? mergeScreenRows : mergeReadings
-        setRows(prev => merge(prev ?? [], result.rows))
-      })
-      if (failures.length) {
-        failures.sort((a, b) => a - b)
-        const which = images.length > 1 ? `${failures.join(', ')}번째 이미지에서 ` : ''
-        setError(`${which}순위표를 읽지 못했어요. 닉네임과 숫자가 보이도록 다시 캡처해 주세요.`)
-      }
-    } finally {
-      if (signal.aborted) await Promise.allSettled(active)
-      await batch.worker?.terminate().catch(() => {})
-      running.current = null
-      if (!signal.aborted) setBusy(false)
+      out.push(r)
     }
+    // 점수 내림차순 = 순위순. 여러 장을 섞어 올려도 표가 게임 화면과 같은 순서가 된다
+    return out.sort((a, b) => (b.score ?? -1) - (a.score ?? -1))
   }
 
-  const run = (file: Blob) => runMany([file])
+  async function run(file: Blob) {
+    if (busyRef.current) return // 읽는 중에 또 넣으면 워커가 겹쳐 폰에서 메모리가 터진다
+    busyRef.current = true
+    setError('')
+    setBusy(true)
+    setProgress(0)
+    setStatus('준비 중')
+    if (imgUrl) URL.revokeObjectURL(imgUrl)
+    setImgUrl(URL.createObjectURL(file))
+    try {
+      const { rows: r, text } = await readImage(file, candidates, (p) => {
+        setProgress(p.progress)
+        setStatus(p.status)
+      }, metric)
+      setRawText(text)
+      setRows((prev) => mergeRows(prev ?? [], r))
+      if (r.length === 0) setError('이 캡처에서는 이름과 점수를 찾지 못했어요. 표가 크게 나오도록 잘라서 다시 올려보세요.')
+    } catch (e) {
+      setError(
+        '글자를 읽는 데 실패했어요. 인터넷 연결을 확인해 주세요. (' +
+          (e instanceof Error ? e.message : String(e)) +
+          ')',
+      )
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
   runRef.current = run
+
+  /** 여러 장을 한 번에 받아 차례로 읽는다 (동시에 돌리면 워커가 겹쳐 폰에서 메모리가 터진다) */
+  async function runMany(files: File[]) {
+    for (const f of files.filter((f) => f.type.startsWith('image/'))) await run(f)
+  }
   /** 드롭된 것 중 이미지 전부 */
   const droppedFiles = (e: React.DragEvent) => [...(e.dataTransfer.files ?? [])]
 
@@ -217,34 +141,21 @@ export function ScoreImport({
   const setRow = (i: number, patch: Partial<OcrRow>) =>
     setRows((prev) => (prev ? prev.map((r, j) => (j === i ? { ...r, ...patch } : r)) : prev))
 
-  const showCount = target === 'mid'
-  const all = rows ?? []
-  const warnings = rankWarnings(all)
-  const matched = all.filter(r => r.matched)
-  const usable = matched.filter(r => !invalidValue(r, showCount))
-  const applicable = usable.filter(r => !extras.includes(r.matched!))
-  const total = usable.reduce((sum, row) => sum + row.score!, 0)
-  const expected = guildScores.length === 1 ? guildScores[0] : undefined
-  const ranks = new Set(usable.map(r => r.rank).filter((rank): rank is number => !!rank))
-  const gaps = Array.from({ length: Math.max(0, ...ranks) }, (_, i) => i + 1).filter(rank => !ranks.has(rank))
+  const usable = (rows ?? []).filter((r) => r.matched && typeof r.score === 'number')
   // 아직 어떤 캡처에도 안 나온 길드원 — 다음 장을 언제 찍을지 판단하는 근거
   const missing = rows ? roster.filter((n) => !usable.some((r) => r.matched === n)) : []
-  const dupes = new Set(matched.filter((r, i) => matched.findIndex(x => x.matched === r.matched) < i).map(r => r.matched))
-  const needsReview = (r: OcrRow) => !!r.matched && (
-    dupes.has(r.matched) || !!invalidValue(r, showCount) || !!reviewReason(r, warnings)
-  )
-  const pending = all.filter(needsReview).length
-  const unassigned = all.filter(r => !r.matched && !r.reviewed).length
-  const filter = onlyReview && pending + unassigned > 0
+  // 같은 사람이 두 번 잡히면 뒤엣것이 덮어써서 조용히 틀릴 수 있으니 미리 알린다
+  const dupes = [...new Set(usable.map((r) => r.matched).filter((n, i, a) => a.indexOf(n) !== i))]
   // 칸이 둘 이상일 때만 어디에 넣는지 밝힌다 (공성전은 칸이 하나라 군더더기)
   const targetLabel = targets && targets.length > 1 ? targets.find((t) => t.key === target)?.label : undefined
-  const hasRows = (rows?.length ?? 0) > 0
-  const unchecked = captures.filter((_, i) => sources[i] === 'instant')
+  // 친 횟수는 중간집계 칸에 넣을 때만 저장한다 — 그때만 칸을 보여 준다.
+  // (최종 집계로 넣으면서 횟수 칸을 보여 주면 '읽었는데 왜 안 들어갔지' 가 된다)
+  const showCount = target === 'mid'
 
   return (
     <Modal
       title={`캡처에서 ${metric} 읽기`}
-      desc="여러 화면의 순위표를 합칩니다. 적용 후 집계표에서 저장하세요."
+      desc={`결과 화면을 캡처해 올리면 닉네임과 ${metric}${josa(metric, '을', '를')} 읽어 입력칸을 채웁니다. 한 화면에 다 안 나오면 스크롤해서 여러 장을 차례로 올리면 됩니다.`}
       onClose={onClose}
       wide
       footer={
@@ -252,14 +163,14 @@ export function ScoreImport({
           <button onClick={onClose}>취소</button>
           <button
             className="primary"
-            disabled={busy || scanning || pending > 0 || applicable.length === 0}
+            disabled={usable.length === 0}
             onClick={() => {
-              onApply(applicable.map((r) => ({ name: r.matched!, value: r.score!, count: r.count })), target)
+              onApply(usable.map((r) => ({ name: r.matched as string, value: r.score as number, count: r.count })), target)
               onClose()
             }}
           >
-            {applicable.length > 0
-              ? `${applicable.length}명 ${targetLabel ? `${targetLabel}에 ` : ''}적용`
+            {usable.length > 0
+              ? `${usable.length}명 ${targetLabel ? `${targetLabel}에 ` : ''}적용`
               : '적용'}
           </button>
         </>
@@ -273,7 +184,6 @@ export function ScoreImport({
             {targets.map((t) => (
               <button
                 key={t.key}
-                disabled={scanning}
                 className={`small ${target === t.key ? 'primary' : ''}`}
                 onClick={() => setTarget(t.key)}
               >
@@ -284,29 +194,9 @@ export function ScoreImport({
         </div>
       )}
 
-      <label className="ocr-mode">
-        <input type="checkbox" checked={verify} disabled={busy || scanning} onChange={e => setVerify(e.target.checked)} />
-        <strong>AI 교차 확인</strong>
-        <span className="muted">{verify ? '서버로 보낸 화면을 두 모델이 읽어요 · 장당 2회' : '서버 판독 · 장당 1회'}</span>
-      </label>
-
-      <ScoreScreenCapture busy={busy} rows={all} onRead={readScreen} onRows={setRows}
-        instant={metric === '점수' ? {
-          roster: candidates,
-          record: (file, rows, guildScore) => recordCapture(file, {
-            rows, source: 'instant', text: rows.map(r => r.raw).join('\n'),
-            guildScores: guildScore === undefined ? [] : [guildScore],
-          }),
-        } : undefined}
-        onActive={active => {
-          setScanning(active)
-          if (active) {
-            setError('')
-            setOnlyReview(false)
-          }
-        }}
-      />
-
+      {/* ★ 파일 입력은 조건부 블록 밖에 둔다 — 안에 두었더니 첫 장을 읽은 뒤 블록이
+          사라지면서 fileRef.current가 null이 되어, [＋ 다른 캡처 추가] 클릭이
+          아무 반응 없이 무시됐다. multiple이라 한 번에 여러 장도 고를 수 있다. */}
       <input
         ref={fileRef}
         type="file"
@@ -320,198 +210,148 @@ export function ScoreImport({
         }}
       />
 
-      {!scanning && <button
-        type="button"
-        className={`ocr-drop w-full ${hasRows ? 'ocr-drop-compact' : ''}`}
-        disabled={busy}
-        onClick={() => fileRef.current?.click()}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault()
-          if (!busy) void runMany(droppedFiles(e))
-        }}
-      >
-        <strong>{hasRows ? '스크린샷 더 선택' : '스크린샷 선택'}</strong>
-        <span className="muted">여러 장 선택 · 끌어놓기 · 붙여넣기</span>
-      </button>}
+      {/* 아직 읽은 게 없을 때 (0명 인식으로 끝난 경우 포함 — 그때도 다시 올릴 길이 있어야 한다) */}
+      {(!rows || rows.length === 0) && (
+        <div
+          className={`ocr-drop ${busy ? 'busy' : ''}`}
+          onClick={() => !busy && fileRef.current?.click()}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault()
+            if (!busy) void runMany(droppedFiles(e))
+          }}
+        >
+          <div className="ocr-drop-ic" aria-hidden>🖼</div>
+          <strong>캡처 이미지를 여기에 끌어다 놓거나 클릭해서 고르세요</strong>
+          <span className="muted">여러 장을 한 번에 골라도 되고, Ctrl+V 로 붙여넣어도 됩니다</span>
+        </div>
+      )}
 
       {busy && (
         <div className="ocr-progress">
           <div className="ocr-bar"><i style={{ width: `${Math.round(progress * 100)}%` }} /></div>
           <span className="muted">{status} {Math.round(progress * 100)}%</span>
+          <p className="muted" style={{ margin: '6px 0 0', fontSize: '0.82rem' }}>
+            보통 몇 초면 끝납니다. 서버가 응답하지 않으면 브라우저에서 직접 읽는데, 그때는 30초쯤 걸려요.
+          </p>
         </div>
       )}
 
       {error && <p className="ocr-error">{error}</p>}
 
-      {!scanning && current && rows && (
+      {imgUrl && rows && (
         <details className="fdetails">
-          <summary>캡처 원본 보기 · {captures.length}장</summary>
-          {captures.length > 1 && (
-            <select className="w-full" aria-label="확인할 캡처" value={selected ?? captures.length - 1}
-              onChange={e => setSelected(Number(e.target.value))}>
-              {captures.map((item, i) => <option key={i} value={i}>{i + 1}번째 · {item.label}</option>)}
-            </select>
-          )}
-          {imgUrl && <img src={imgUrl} alt={`선택한 캡처 ${current.label}`} className="ocr-preview" />}
+          <summary>올린 이미지 보기</summary>
+          <img src={imgUrl} alt="올린 캡처" className="ocr-preview" />
         </details>
       )}
 
-      {!scanning && rows && rows.length > 0 && (
+      {rows && rows.length > 0 && (
         <>
-          <div className="ocr-summary" aria-live="polite">
-            <div className="row between">
-              <strong>{usable.length}명 · 합계 {total.toLocaleString()}</strong>
-              <span className="muted">{[...new Set(sources)].map(source => sourceNames[source]).join(' · ')} {sources.length}장</span>
-            </div>
-            {expected !== undefined && (
-              <div className={total === expected ? 'ocr-balanced' : 'ocr-mismatch'}>
-                {total === expected ? '길드 점수와 일치' : `길드 점수 ${expected.toLocaleString()} · 차이 ${Math.abs(expected - total).toLocaleString()}`}
-              </div>
-            )}
-            {guildScores.length > 1 && <div className="ocr-mismatch">길드 점수가 서로 달라요 · {guildScores.map(v => v.toLocaleString()).join(' / ')}</div>}
-            {unchecked.length > 0 && (total !== expected || pending + unassigned > 0) && (
-              <div className="row between">
-                <button className="small" type="button" disabled={busy}
-                  onClick={() => void runMany(unchecked.map(c => c.file), true)}>
-                  기기 판독 {unchecked.length}장 AI로 재검사
-                </button>
-                <span className="muted">선택 시 서버 전송 · 최대 {unchecked.length * (verify ? 2 : 1)}회</span>
-              </div>
-            )}
-            {usable.length > applicable.length && (
-              <div className="muted">외부 처리한 {usable.length - applicable.length}명은 검산에만 포함하고 기존 기록은 유지합니다.</div>
-            )}
-            {gaps.length > 0 && <div>빠진 순위 · {gaps.slice(0, 10).join(', ')}위{gaps.length > 10 && ` 외 ${gaps.length - 10}개`}</div>}
-            {missing.length > 0 && <div className="muted">
-              미인식 {missing.length}명 · {missing.slice(0, 8).join(', ')}
-              {missing.length > 8 && ` 외 ${missing.length - 8}명`}
-            </div>}
+          <div
+            className={`ocr-more ${busy ? 'busy' : ''}`}
+            onClick={() => !busy && fileRef.current?.click()}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault()
+              if (!busy) void runMany(droppedFiles(e))
+            }}
+          >
+            ＋ 다른 캡처 추가 — 눌러서 고르거나, 끌어놓거나, Ctrl+V (여러 장도 한 번에, 자동으로 합쳐져요)
           </div>
-          {pending + unassigned > 0 && (
-            <div className="row between ocr-issues">
-              <span>확인 필요 {pending}건 · 미지정 {unassigned}건</span>
-              <button className="small" aria-pressed={filter} onClick={() => setOnlyReview(!filter)}>
-                {filter ? '전체 보기' : '확인할 행만 보기'}
-              </button>
-            </div>
+          {missing.length > 0 && (
+            <p className="ocr-missing">
+              아직 없는 길드원 {missing.length}명: {missing.slice(0, 8).join(', ')}
+              {missing.length > 8 && ` 외 ${missing.length - 8}명`}
+            </p>
           )}
-          {dupes.size > 0 && (
-            <p className="ocr-error">중복된 길드원은 한 행만 남겨 주세요. {[...dupes].join(', ')}</p>
+          <div className="hint-row">
+            {usable.length}명 인식 · <b>이름이나 점수가 틀렸으면 여기서 고친 뒤 적용하세요.</b>
+          </div>
+          {dupes.length > 0 && (
+            <p className="ocr-error">같은 사람이 여러 줄에 잡혔어요: {dupes.join(', ')} — 하나만 남기고 [건너뜀]으로 바꿔주세요.</p>
           )}
           <div className="table-wrap ocr-table">
             <table>
               <thead>
                 <tr>
-                  <th className="ocr-source">읽은 줄</th>
+                  <th style={{ width: '38%' }}>읽은 줄</th>
                   <th>길드원</th>
-                  <th className="ocr-value">{metric}</th>
-                  {showCount && <th className="ocr-count" title="캡처의 'N회 도전'">횟수</th>}
+                  <th style={{ textAlign: 'right', width: 130 }}>{metric}</th>
+                  {showCount && <th style={{ textAlign: 'right', width: 72 }} title="캡처의 'N회 도전'">횟수</th>}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r, i) => {
-                  if (filter && !needsReview(r) && (r.matched || r.reviewed)) return null
-                  const reason = reviewReason(r, warnings)
-                  const invalid = r.matched && invalidValue(r, showCount)
-                  return (
-                    <Fragment key={i}>
-                      <tr className={needsReview(r) || !r.matched ? 'row-fail' : ''}>
-                        <td className="ocr-source ocr-raw">{r.raw}</td>
-                        <td>
-                          <select
-                            aria-label={`${i + 1}행 길드원`}
-                            value={r.matched ?? ''}
-                            onChange={e => setRow(i, {
-                              matched: e.target.value || undefined, confidence: 1, ambiguous: false,
-                              reviewed: !e.target.value || !r.issue,
-                            })}
-                          >
-                            <option value="">— 건너뜀 —</option>
-                            {roster.map((n) => <option key={n} value={n}>{n}</option>)}
-                            {extras.length > 0 && (
-                              <optgroup label="외부 처리한 계정">
-                                {extras.map((n) => <option key={n} value={n}>{n}</option>)}
-                              </optgroup>
-                            )}
-                          </select>
-                          {!r.matched && r.suggestion && <em className="ocr-guess"> 혹시 {r.suggestion}?</em>}
-                          {!r.matched && <span className="ocr-unmatched">{r.readName}</span>}
-                        </td>
-                        <td className="ocr-value">
-                          <input
-                            type="number"
-                            className="num-tab"
-                            aria-label={`${i + 1}행 ${metric}`}
-                            min={0}
-                            step={1}
-                            value={r.score ?? ''}
-                            placeholder="0"
-                            onChange={(e) => setRow(i, { score: e.target.value === '' ? undefined : Number(e.target.value) })}
-                          />
-                        </td>
-                        {showCount && (
-                          <td className="ocr-count">
-                            {/* 잘못 읽었으면 여기서 고친다 — 적용하면 중간집계 옆에 그대로 붙는다 */}
-                            <input
-                              type="number"
-                              className="num-tab"
-                              aria-label={`${i + 1}행 횟수`}
-                              min={1}
-                              max={999}
-                              value={r.count ?? ''}
-                              placeholder="—"
-                              onChange={(e) => setRow(i, { count: e.target.value === '' ? undefined : Number(e.target.value) })}
-                            />
-                          </td>
-                        )}
-                      </tr>
-                      {(invalid || reason) && (
-                        <tr className="ocr-review">
-                          <td className="ocr-source">원본과 비교해 주세요</td>
-                          <td colSpan={showCount ? 3 : 2}>
-                            <div className="row">
-                              <strong>{invalid || reason}</strong>
-                              {!invalid && (
-                                <>
-                                  <button className="small" onClick={() => setRow(i, { reviewed: true })}>
-                                    {r.matched} · {r.score?.toLocaleString()}{r.count ? ` · ${r.count}회` : ''} 확인
-                                  </button>
-                                  {r.alternatives?.map((choice, j) => (
-                                    <button key={j} className="small" onClick={() => setRow(i, {
-                                      ...choice, alternatives: undefined, issue: undefined, reviewed: !!choice.matched,
-                                    })}>
-                                      {choice.matched ?? choice.readName} · {choice.score?.toLocaleString()}
-                                      {choice.count ? ` · ${choice.count}회` : ''} 선택
-                                    </button>
-                                  ))}
-                                </>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
+                {rows.map((r, i) => (
+                  <tr key={i} className={r.matched ? '' : 'row-fail'}>
+                    <td className="ocr-raw">
+                      {r.raw}
+                      {!r.matched && r.suggestion && (
+                        <em className="ocr-guess"> 혹시 {r.suggestion}?</em>
                       )}
-                    </Fragment>
-                  )
-                })}
+                    </td>
+                    <td>
+                      <select
+                        value={r.matched ?? ''}
+                        onChange={(e) => setRow(i, { matched: e.target.value || undefined, confidence: e.target.value ? 1 : 0 })}
+                      >
+                        <option value="">— 건너뜀 —</option>
+                        {roster.map((n) => <option key={n} value={n}>{n}</option>)}
+                        {extras.length > 0 && (
+                          <optgroup label="외부 처리한 계정">
+                            {extras.map((n) => <option key={n} value={n}>{n}</option>)}
+                          </optgroup>
+                        )}
+                      </select>
+                      {r.matched && (r.ambiguous || r.confidence < 0.85) && (
+                        <em
+                          className="ocr-warn"
+                          title={
+                            r.ambiguous
+                              ? '비슷한 이름이 둘 이상이라 어느 쪽인지 확실하지 않아요'
+                              : '글자가 정확히 일치하지 않아 비슷한 이름으로 맞춘 것'
+                          }
+                        >
+                          확인 필요
+                        </em>
+                      )}
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <input
+                        type="number"
+                        className="num-tab"
+                        value={r.score ?? ''}
+                        placeholder="0"
+                        onChange={(e) => setRow(i, { score: e.target.value === '' ? undefined : Number(e.target.value) })}
+                        style={{ width: 120, textAlign: 'right' }}
+                      />
+                    </td>
+                    {showCount && (
+                      <td style={{ textAlign: 'right' }}>
+                        {/* 잘못 읽었으면 여기서 고친다 — 적용하면 중간집계 옆에 그대로 붙는다 */}
+                        <input
+                          type="number"
+                          className="num-tab"
+                          min={0}
+                          value={r.count ?? ''}
+                          placeholder="—"
+                          onChange={(e) => setRow(i, { count: e.target.value === '' ? undefined : Number(e.target.value) })}
+                          style={{ width: 60, textAlign: 'right' }}
+                        />
+                      </td>
+                    )}
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
 
           <details className="fdetails" open={showRaw} onToggle={(e) => setShowRaw((e.target as HTMLDetailsElement).open)}>
-            <summary>판독 원문 · {(selected ?? captures.length - 1) + 1}번째 캡처</summary>
-            <pre className="ocr-rawtext">{current?.text}</pre>
+            <summary>읽은 원문 전체 (잘 안 맞을 때 확인용)</summary>
+            <pre className="ocr-rawtext">{rawText}</pre>
           </details>
 
-          <button className="small" style={{ marginTop: 10 }} disabled={busy} onClick={() => {
-            setRows(null)
-            setSources([])
-            setGuildScores([])
-            setError('')
-            setCaptures([])
-            setSelected(undefined)
-            setImgUrl('')
-          }}>
+          <button className="small" style={{ marginTop: 10 }} onClick={() => { setRows(null); setError('') }}>
             전부 지우고 처음부터
           </button>
         </>
