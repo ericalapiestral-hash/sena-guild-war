@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { MAX_PARALLEL_READS, mergeScreenRows, OcrBatch, type OcrRow } from '../lib/ocr'
-import { createScrollSampler, LAST_RANK, scanProgress, type CardLayout } from '../lib/rankingScan'
-import { createFastRanking, type FastReading } from '../lib/fastRanking'
+import { LAST_RANK, scanProgress, type CardLayout } from '../lib/rankingScan'
+import { encodeFrame, frameState } from '../lib/rankingFrames'
+import { startRankingFeed } from '../lib/rankingFeed'
 
 type ReadFrame = (file: Blob, signal: AbortSignal, batch: OcrBatch) => Promise<OcrRow[]>
+type Pending = { count: number; ranks: Set<number> }
 
 type Instant = { roster: string[]; record: (file: Blob, rows: OcrRow[]) => void }
 type Capture = {
@@ -13,23 +15,6 @@ type Capture = {
   local?: OcrRow[]
   layout?: CardLayout
   retry?: boolean
-}
-
-function frameOf(video: HTMLVideoElement, canvas: HTMLCanvasElement) {
-  const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight))
-  const width = Math.round(video.videoWidth * scale)
-  const height = Math.round(video.videoHeight * scale)
-  if (canvas.width !== width) canvas.width = width
-  if (canvas.height !== height) canvas.height = height
-  const context = canvas.getContext('2d', { willReadFrequently: true })
-  if (!context) throw new Error('캡처 실패')
-  context.drawImage(video, 0, 0, canvas.width, canvas.height)
-  return canvas
-}
-
-function encode(canvas: HTMLCanvasElement) {
-  return new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('캡처 실패')), 'image/jpeg', 0.96))
 }
 
 // 이미 전송한 화면에서 순위·이름·점수 부분만 확대한다. 아래 고정된 내 순위는 포함하지 않는다.
@@ -44,7 +29,7 @@ async function focusList(file: Blob, layout: CardLayout) {
     const ctx = canvas.getContext('2d')!
     ctx.imageSmoothingQuality = 'high'
     ctx.drawImage(bitmap, right - width, top, width, bottom - top, 0, 0, canvas.width, canvas.height)
-    return await encode(canvas)
+    return await encodeFrame(canvas)
   } finally {
     bitmap.close()
   }
@@ -53,51 +38,42 @@ async function focusList(file: Blob, layout: CardLayout) {
 // 판독이 몇 초씩 걸려도 그 사이에 지나가는 행은 계속 수집한다.
 // 응답이 도착한 순서대로 합치고 완료·중지 시 남은 대기열과 진행 중인 요청을 모두 취소한다.
 function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: OcrRow[], read: ReadFrame,
-  onRows: (rows: OcrRow[]) => void, onPending: (count: number) => void, finish: (reason: string) => void,
-  instant?: Instant) {
-  const sampler = createScrollSampler()
-  const canvas = document.createElement('canvas')
+  onRows: (rows: OcrRow[]) => void, onPending: (pending: Pending) => void, finish: (reason: string) => void,
+  hint: (text: string) => void, instant?: Instant) {
   const batch = new OcrBatch(signal)
   const queue: Capture[] = []
   let retries = 0
   let merged = initial
-  let active = 0
-  let capturing = false
-  let failures = 0
+  const active = new Set<Capture>()
   let lastCapture = performance.now()
-  let first = true
-  let nearEnd = false
-  let fast: ReturnType<typeof createFastRanking> | undefined
-  let fastWidth = 0
+  let state = frameState(initial)
 
-  function inspect(centers: number[], layout?: CardLayout) {
-    if (!instant) return
-    try {
-      const width = layout ? Math.round(layout.scale * 1920) : canvas.width
-      if (!fast || Math.abs(fastWidth - width) > width * 0.04) {
-        fast = createFastRanking(instant.roster, width)
-        fastWidth = width
-      }
-      return fast(canvas, centers, merged, layout)
-    } catch { /* 지원하지 않는 글꼴·캔버스에서는 기존 판독을 사용한다. */ }
+  // 대조 중인 후보는 화면에만 표시한다. 완료 인원이나 적용할 점수에는 포함하지 않는다.
+  function showPending() {
+    const ranks = new Set<number>()
+    for (const item of [...active, ...queue]) {
+      for (const row of item.local ?? []) if (row.rank) ranks.add(row.rank)
+    }
+    onPending({ count: queue.length + active.size, ranks })
   }
 
   function accept(added: OcrRow[]) {
-    failures = 0
+    hint('')
     merged = mergeScreenRows(merged, added)
     onRows(merged)
-    const { ranks, complete } = scanProgress(merged)
-    nearEnd = !!instant && !ranks.has(LAST_RANK) && (ranks.has(LAST_RANK - 1) || ranks.has(LAST_RANK - 2))
+    state = frameState(merged)
+    const { complete } = scanProgress(merged)
     // 순위 숫자만 채워지고 명단에 못 붙은 줄이 있으면 진행 중인 확대 판독까지 기다린다.
-    if (complete && (!active || merged.every(r => r.matched))) finish('complete')
+    if (complete && (!active.size || merged.every(r => r.matched))) finish('complete')
   }
 
   async function drain() {
-    if (active >= MAX_PARALLEL_READS) return
-    active++
+    if (active.size >= MAX_PARALLEL_READS) return
+    let item: Capture | undefined
     try {
       while (!signal.aborted && queue.length) {
-        const item = queue.shift()!
+        item = queue.shift()!
+        active.add(item)
         const server = await read(item.file, signal, batch).catch(() => [])
         if (signal.aborted) return
         // 한 줄 때문에 AI로 넘어간 장도 나머지 줄의 기기 판독은 버리지 않는다.
@@ -106,9 +82,8 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
         if (added.length) {
           accept(added)
           if (signal.aborted) return
-        } else if (++failures >= 3) {
-          finish('순위표를 읽지 못해 공유를 종료했어요. 닉네임과 점수가 보이는 게임 창을 선택해 주세요.')
-          return
+        } else {
+          hint('이 구간은 읽지 못했어요. 공유는 유지되니 순위표를 계속 보여 주세요.')
         }
         const numbered = added.filter(r => r.rank)
         const matched = new Set(numbered.map(r => r.matched).filter(Boolean))
@@ -122,65 +97,48 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
             if (file) queue.push({ file, count: item.count, release: item.release, retry: true })
           }
         }
-        onPending(queue.length + active - 1)
+        active.delete(item)
+        showPending()
       }
     } finally {
-      active--
-      if (!signal.aborted && !active && !queue.length && scanProgress(merged).complete) finish('complete')
-      if (signal.aborted && !active) await batch.worker?.terminate().catch(() => {})
+      if (item) active.delete(item)
+      if (!signal.aborted && !active.size && !queue.length && scanProgress(merged).complete) finish('complete')
+      if (signal.aborted && !active.size) await batch.worker?.terminate().catch(() => {})
     }
   }
 
-  const tick = async () => {
-    if (capturing || signal.aborted) return
-    const now = performance.now()
-    if (!active && now - lastCapture > 120_000) {
-      finish('2분 동안 새 순위가 없어 공유를 종료했어요. 읽은 결과는 유지됩니다.')
-      return
-    }
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth) return
-    try {
-      // 빠른 스크롤 중에 좌표를 찾은 프레임과 숫자를 읽는 프레임이 달라지지 않게 한다.
-      let local: FastReading | undefined
-      const frame = sampler(instant ? frameOf(video, canvas) : video, now, nearEnd, (centers, layout) => {
-        local = inspect(centers, layout)
-        return !!local?.complete
-      })
-      if (!frame) return
-      capturing = true
-      if (!instant) frameOf(video, canvas)
-      const encoding = encode(canvas)
-      // 첫 장은 길드 총점을 얻기 위해 서버로 보낸다.
-      local ??= inspect(frame.centers, frame.layout)
-      const needsServer = first || !local?.complete
-      first = false
-      const file = await encoding
+  startRankingFeed(video, {
+    signal, roster: instant?.roster, state: () => state,
+    interrupted: () => hint('화면이 잠시 끊겼어요. 읽은 기록은 유지하고 다음 화면을 기다립니다.'),
+    capture: ({ file, count, layout, local, needsServer }, release) => {
       if (signal.aborted) return
-      lastCapture = now
-      if (!needsServer && local && instant) {
-        instant.record(file, local.rows)
-        accept(local.rows)
+      lastCapture = performance.now()
+      hint('')
+      if (!needsServer && local?.length && instant) {
+        instant.record(file, local)
+        accept(local)
         return
       }
-      // 빠르게 여러 번 왕복하더라도 마지막 화면을 담을 자리를 남긴다.
       if (queue.length >= 15) queue.pop()?.release()
-      queue.push({ file, ...frame, local: local?.rows })
-      onPending(queue.length + active)
+      queue.push({ file, count, layout, local, release })
+      showPending()
       void drain()
-    } catch {
-      if (!signal.aborted) finish('게임 창을 읽을 수 없어 공유를 종료했어요. 다시 연결해 주세요.')
-    } finally {
-      capturing = false
+    },
+  })
+  // 탭이나 게임 창을 바꾸는 동안 빈 화면이 이어져도 판독은 재개할 수 있게 한다.
+  const timer = window.setInterval(() => {
+    const elapsed = performance.now() - lastCapture
+    if (!active.size && elapsed > 120_000) {
+      finish('2분 동안 새 순위가 없어 공유를 종료했어요. 읽은 결과는 유지됩니다.')
+    } else if (!active.size && elapsed > 4_000 && !merged.length) {
+      hint('순위표를 찾고 있어요. 직전 길드원 랭킹에서 순위와 점수가 함께 보이게 해 주세요.')
     }
-  }
-  video.addEventListener('loadeddata', tick, { once: true, signal })
-  const timer = window.setInterval(tick, 100)
+  }, 1000)
   signal.addEventListener('abort', () => {
     window.clearInterval(timer)
     queue.length = 0
-    if (!active) void batch.worker?.terminate().catch(() => {})
+    if (!active.size) void batch.worker?.terminate().catch(() => {})
   }, { once: true })
-  void tick()
 }
 
 export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, instant }: {
@@ -194,16 +152,17 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, insta
   const videoRef = useRef<HTMLVideoElement>(null)
   const session = useRef<AbortController | null>(null)
   const [phase, setPhase] = useState<'idle' | 'connecting' | 'sharing'>('idle')
-  const [pending, setPending] = useState(0)
+  const [{ count: pending, ranks: reading }, setPending] = useState<Pending>({ count: 0, ranks: new Set() })
   const [quick, setQuick] = useState(true)
   const [message, setMessage] = useState('')
+  const [hint, setHint] = useState('')
   const progress = scanProgress(rows)
   useEffect(() => () => session.current?.abort(), [])
 
   function stop(reason: string) {
     session.current?.abort()
     session.current = null
-    setPending(0)
+    setPending({ count: 0, ranks: new Set() })
     setPhase('idle')
     onActive(false)
     setMessage(reason)
@@ -215,6 +174,7 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, insta
     session.current = controller
     const { signal } = controller
     setMessage('')
+    setHint('')
     setPhase('connecting')
     onActive(true)
     try {
@@ -233,7 +193,7 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, insta
       stream.getVideoTracks()[0].addEventListener('ended', () => stop('stopped'), { once: true, signal })
       video.srcObject = stream
       setPhase('sharing')
-      watchRanking(video, signal, rows, onRead, onRows, setPending, stop, quick ? instant : undefined)
+      watchRanking(video, signal, rows, onRead, onRows, setPending, stop, setHint, quick ? instant : undefined)
     } catch (err) {
       if (signal.aborted) return
       stop(err instanceof DOMException && err.name === 'NotAllowedError'
@@ -258,13 +218,15 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive, insta
           {phase === 'sharing' && <>
             <p className="muted">
               {pending ? `${pending}장 처리 중 · ` : ''}
-              {pending && progress.ranks.has(LAST_RANK) ? '30위까지 도착했어요. 남은 판독을 기다려 주세요.'
+              {hint || (pending && (progress.ranks.has(LAST_RANK) || reading.has(LAST_RANK)) ? '30위까지 도착했어요. 남은 판독을 기다려 주세요.'
                 : !pending && progress.gaps.length ? `빠진 순위 ${progress.gaps.join(', ')}위 구간을 다시 보여 주세요.`
-                : '순위표를 천천히 내리세요. 1~30위를 모두 읽으면 공유가 종료됩니다.'}
+                : reading.size ? '점선은 대조 중인 순위예요. 계속 내려도 됩니다.'
+                : '순위표를 천천히 내리세요. 1~30위를 모두 읽으면 공유가 종료됩니다.')}
             </p>
-            {progress.numbered && <div className="ocr-rank-grid" aria-label="읽은 순위">
+            {(progress.numbered || reading.size > 0) && <div className="ocr-rank-grid" aria-label="순위별 판독 상태">
               {Array.from({ length: LAST_RANK }, (_, i) => i + 1).map(rank => (
-                <span key={rank} className={progress.ranks.has(rank) ? 'done' : !pending && progress.gaps.includes(rank) ? 'gap' : ''}>
+                <span key={rank} className={progress.ranks.has(rank) ? 'done' : reading.has(rank) ? 'reading'
+                  : !pending && progress.gaps.includes(rank) ? 'gap' : ''}>
                   {rank}
                 </span>
               ))}

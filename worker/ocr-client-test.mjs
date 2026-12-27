@@ -3,9 +3,98 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRowTracker, findCardLayout, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
 import { fastRows, partialRows, parseDigits } from '../src/lib/fastRanking.ts'
+import { createRowEvidence, frameState } from '../src/lib/rankingFrames.ts'
+import { startRankingFeed } from '../src/lib/rankingFeed.ts'
 import { compareReadings, mergeReadings, mergeScreenRows, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
+
+test('다른 위치에서 같은 닉네임과 점수를 다시 읽은 경우에만 중간 프레임에서 누락을 보완한다', () => {
+  const confirm = createRowEvidence()
+  const a = row('별', 256000, 23)
+  assert.deepEqual(confirm([a], 0.3, []), [])
+  assert.deepEqual(confirm([a], 0.301, []), [])
+  assert.deepEqual(confirm([{ ...a, score: 256001 }], 0.4, []), [])
+  assert.deepEqual(confirm([a], 0.35, []), [])
+  assert.deepEqual(confirm([a], 0.28, []), [a])
+  assert.deepEqual(confirm([a], 0.31, [row('달', 256000, 23)]), [])
+  assert.deepEqual(confirm([a], 0.31, [row('별', 256000, 22)]), [])
+})
+
+test('타이머가 멎어도 트랙에서 읽고, 분석이 밀리면 마지막 화면을 남기며, 종료 시 입력을 정리한다', async t => {
+  let worker, stream, stopped = false, terminated = false, cancelled = false
+  const posted = []
+  const clone = { stop() { stopped = true } }
+  const video = {
+    srcObject: { getVideoTracks: () => [{ clone: () => clone }] },
+    readyState: 0,
+  }
+  const mocks = {
+    OffscreenCanvas: class {},
+    VideoFrame: class {},
+    Worker: class {
+      constructor() { worker = this }
+      terminate() { terminated = true }
+      postMessage(data) { if (data.frame) posted.push(data.frame.id) }
+    },
+    window: {
+      setInterval: () => 1,
+      clearInterval() { cancelled = true },
+      MediaStreamTrackProcessor: class {
+        constructor({ track }) {
+          assert.equal(track, clone)
+          this.readable = new ReadableStream({ start(c) { stream = c } })
+        }
+      },
+    },
+  }
+  for (const [key, value] of Object.entries(mocks)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key])
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+  }
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const controller = new AbortController()
+  const closed = []
+  startRankingFeed(video, {
+    signal: controller.signal, state: () => frameState([]),
+    interrupted: () => assert.fail(), capture: () => assert.fail(),
+  })
+  for (let id = 1; id <= 5; id++) {
+    now += 70
+    stream.enqueue({ id, close: () => closed.push(id) })
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.deepEqual(posted, [1, 2, 3])
+  assert.deepEqual(closed, [4])
+  worker.onmessage({ data: { type: 'processed' } })
+  assert.deepEqual(posted, [1, 2, 3, 5])
+  controller.abort()
+  assert.ok(cancelled && stopped && terminated)
+})
+
+test('순위 한 글자를 잘못 읽은 프레임에서도 독립적으로 확인된 나머지 네 줄을 살린다', () => {
+  const lines = [13, 14, 15, 16, 17].map(rank => ({ rank, name: '멤버' + rank, score: 8000 - rank }))
+  lines[2].rank = 25
+  assert.deepEqual(partialRows(lines).map(r => r.rank), [13, 14, 16, 17])
+  assert.equal(fastRows(lines), undefined)
+})
+
+test('실패한 프레임이 다른 화면과 겹쳐도 그 구간을 지나갈 때 다시 수집한다', () => {
+  const track = createRowTracker()
+  const view = start => Array.from({length: 5}, (_,i) => {
+    const ink = new Uint16Array(35)
+    ink[start+i] = 500
+    return ink
+  })
+  track(view(1), 0)
+  const failed = track(view(4), 100)
+  track(view(7), 200)
+  failed.release()
+  assert.ok(track(view(4), 300))
+  assert.ok(!track(view(4), 400))
+})
 
 test('한 줄이 흐리면 앞뒤에서 확실히 읽은 값만 남기고 누락한 순위와 점수를 지어내지 않는다', () => {
   const lines = [15, 16, 17, 18, 19].map(rank => ({ rank, name: '멤버' + rank, score: 300 - rank }))
@@ -239,7 +328,7 @@ test('마지막 한 줄은 화면이 멈추기 전에도 한 번만 전달한다
   assert.ok(!track(view(26), 510))
 })
 
-test('앞 화면에 두 줄이 추가되면 확실한 기기 판독만 먼저 받고 AI 전송은 기존 간격을 지킨다', () => {
+test('한두 줄만 추가돼도 확실한 기기 판독은 먼저 받고 AI 전송은 기존 간격을 지킨다', () => {
   const track = createRowTracker()
   const view = n => Array.from({ length: 5 }, (_, i) => {
     const pixels = new Uint16Array(32)
@@ -250,7 +339,9 @@ test('앞 화면에 두 줄이 추가되면 확실한 기기 판독만 먼저 �
   assert.ok(!track(view(3), 100, false, () => false))
   assert.ok(track(view(3), 200, false, () => true))
   assert.ok(!track(view(3), 300, false, () => true))
-  assert.ok(!track(view(4), 400, false, () => true))
+  assert.ok(!track(view(4), 400, false, () => false))
+  assert.ok(track(view(4), 480, false, () => true))
+  assert.ok(!track(view(4), 500, false, () => true))
 })
 
 test('점수 열은 밝은 표와 어두운 표 모두 감지하고 빈 창에서는 전송하지 않는다', () => {

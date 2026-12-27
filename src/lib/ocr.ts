@@ -437,7 +437,8 @@ function crop(src: HTMLCanvasElement, r: Rect): HTMLCanvasElement {
   const c = document.createElement('canvas')
   c.width = Math.max(1, Math.round(r.width))
   c.height = Math.max(1, Math.round(r.height))
-  c.getContext('2d')?.drawImage(src, Math.round(r.left), Math.round(r.top), c.width, c.height, 0, 0, c.width, c.height)
+  c.getContext('2d', { willReadFrequently: true })?.drawImage(src,
+    Math.round(r.left), Math.round(r.top), c.width, c.height, 0, 0, c.width, c.height)
   return c
 }
 
@@ -493,7 +494,7 @@ function draw(bmp: ImageBitmap, w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
-  const ctx = c.getContext('2d')
+  const ctx = c.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('캔버스를 만들 수 없어요')
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(bmp, 0, 0, w, h)
@@ -577,7 +578,7 @@ function cropToList(canvas: HTMLCanvasElement): { canvas: HTMLCanvasElement; car
 }
 
 /** 서버로 보내기 좋게 줄인다. 실측상 1000~1300px 폭에서 가장 잘 읽힌다. */
-async function toUploadBlob(file: Blob) {
+async function prepareImage(file: Blob) {
   const bmp = await createImageBitmap(file)
   const k = Math.min(1, 1280 / Math.max(bmp.width, bmp.height))
   let list: ReturnType<typeof cropToList>
@@ -586,13 +587,12 @@ async function toUploadBlob(file: Blob) {
   } finally {
     bmp.close()
   }
-  const blob: Blob = await new Promise((res, rej) =>
-    list.canvas.toBlob((b) => (b ? res(b) : rej(new Error('이미지 변환 실패'))), 'image/jpeg', 0.92),
-  )
-  const buf = new Uint8Array(await blob.arrayBuffer())
-  let bin = ''
-  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000))
-  return { b64: btoa(bin), mime: 'image/jpeg', cardCount: list.cardCount }
+  // 전송용으로 축소한 영역만 바로 base64로 변환한다. 영상 재생 중 유휴 시간을
+  // 기다리는 toBlob과 바이너리 문자열을 거치지 않아 다음 전송 준비가 밀리지 않는다.
+  const url = list.canvas.toDataURL('image/jpeg', 0.92)
+  const prefix = 'data:image/jpeg;base64,'
+  if (!url.startsWith(prefix)) throw new Error('이미지 변환 실패')
+  return { b64: url.slice(prefix.length), mime: 'image/jpeg', cardCount: list.cardCount }
 }
 
 interface ServerRow { rank?: number; name: string; score: number; count?: number }
@@ -734,7 +734,7 @@ async function readImageApi(
   if (!base) throw new Error('서버 주소가 없어요')
   onProgress?.({ progress: 0.15, status: '이미지 준비 중' })
   const { b64, mime, cardCount } = await (batch
-    ? batch.prepareUpload(() => toUploadBlob(file)) : toUploadBlob(file))
+    ? batch.prepareUpload(() => prepareImage(file)) : prepareImage(file))
   signal?.throwIfAborted()
   onProgress?.({ progress: 0.35, status: mode === 'verify' ? 'AI 교차 판독 중' : 'AI 판독 중' })
   const ctrl = new AbortController()

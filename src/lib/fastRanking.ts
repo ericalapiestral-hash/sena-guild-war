@@ -1,5 +1,5 @@
 import type { OcrRow } from './ocr'
-import { LAST_RANK, type CardLayout } from './rankingScan.ts'
+import { LAST_RANK, scanCanvas, type CardLayout, type ScanCanvas } from './rankingScan.ts'
 
 // 게임의 공성전 목록 전용. 모호한 글자나 다른 레이아웃은 기존 AI 판독에 넘긴다.
 type ReadLine = { rank?: number; name?: string; score?: number }
@@ -13,9 +13,13 @@ export function fastRows(lines: ReadLine[]): OcrRow[] | undefined {
 export function partialRows(lines: ReadLine[]): OcrRow[] {
   if (lines.length < 3 || lines.length > 5) return []
   const out: OcrRow[] = []
-  let offset: number | undefined
+  // 하나의 잘못된 순위가 전체 화면을 무효화하지 않도록 세 줄 이상이 일치하는지 본다.
+  const starts = lines.map(({ rank }, i) => rank ? rank - i : undefined)
+  const agreed = starts.find(start => start !== undefined &&
+    starts.filter((n, i) => n === start && lines[i].name && lines[i].score !== undefined).length >= 3)
+  let offset = agreed
   for (const [i, { rank, name, score }] of lines.entries()) {
-    if (!rank) continue
+    if (!rank || (agreed !== undefined && rank - i !== agreed)) continue
     if (rank < 1 || rank > LAST_RANK || !Number.isInteger(rank)) return []
     offset ??= rank - i
     if (offset !== rank - i) return []
@@ -37,9 +41,9 @@ export function parseDigits(s: string) {
 type Mask = { width: number; height: number; ink: Uint8Array }
 type Shape = { ratio: number; cells: Float32Array; top: number; height: number }
 type Sample = Shape & { label: string }
+type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
-function mask(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, white = false, threshold = 142): Mask {
-  const { data } = ctx.getImageData(x, y, width, height)
+function mask({ data, width, height }: ImageData, white = false, threshold = 142): Mask {
   const ink = new Uint8Array(width * height)
   for (let i = 0; i < ink.length; i++) {
     // 스크롤 경계에서 카드 위를 가리는 어두운 구분선
@@ -112,7 +116,7 @@ function identify(input: Shape | undefined, samples: Sample[], min: number, marg
   if (first >= min && first - second >= margin) return label
 }
 
-function samples(ctx: CanvasRenderingContext2D, labels: string[], fonts: string[], columns: number) {
+function samples(ctx: Context, labels: string[], fonts: string[], columns: number) {
   const result: Sample[] = []
   for (const font of fonts) {
     ctx.font = font
@@ -124,7 +128,7 @@ function samples(ctx: CanvasRenderingContext2D, labels: string[], fonts: string[
       ctx.fillRect(0, 0, w, 80)
       ctx.fillStyle = 'black'
       ctx.fillText(label, 8, 60)
-      const s = shape(mask(ctx, 0, 0, w, 80), columns)
+      const s = shape(mask(ctx.getImageData(0, 0, w, 80)), columns)
       if (s) result.push({ label, ...s })
     }
   }
@@ -155,7 +159,7 @@ function scoreOf(line: Mask, digits: Sample[]) {
 
 // 명단을 현재 기기의 글꼴로 한 번만 그린다. 순위·점수는 명단과 독립적으로 읽는다.
 export function createFastRanking(roster: string[], width: number) {
-  const canvas = document.createElement('canvas')
+  const canvas = scanCanvas()
   canvas.width = 920
   canvas.height = 80
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
@@ -171,7 +175,7 @@ export function createFastRanking(roster: string[], width: number) {
     `bold ${size}px sans-serif`, 'bold 29px sans-serif', `bold ${size}px "Malgun Gothic", sans-serif`,
     '700 30px "Pretendard Variable", sans-serif', `bold ${size}px "Noto Sans KR", sans-serif`,
   ], 48)
-  return (frame: HTMLCanvasElement, centers: number[], known: OcrRow[] = [], layout?: CardLayout): FastReading | undefined => {
+  return (frame: ScanCanvas, centers: number[], known: OcrRow[] = [], layout?: CardLayout): FastReading | undefined => {
     const scale = layout?.scale ?? frame.width / 1920
     const left = layout ? layout.right - 1737 * scale : 0
     if (scale < 0.46 || (!layout && Math.abs(frame.height / scale - 1080) > 85)) return
@@ -179,18 +183,19 @@ export function createFastRanking(roster: string[], width: number) {
     if (!src) return
     // 1920×1080 공성전 기준 가로 위치. 세로 위치는 스크롤에 따라 매 프레임 새로 검출한다.
     const lines = centers.map(y => {
-      const area = (x: number, dy: number, w: number, h: number, white = false, threshold = 142) =>
-        mask(src, Math.round(left + x * scale), Math.round(y * frame.height + dy * scale),
-          Math.round(w * scale), Math.round(h * scale), white, threshold)
+      const area = (x: number, dy: number, w: number, h: number) =>
+        src.getImageData(Math.round(left + x * scale), Math.round(y * frame.height + dy * scale),
+          Math.round(w * scale), Math.round(h * scale))
       // 작은 글자의 붙은 획과 흐린 획을 서로 다른 밝기에서 읽고, 값이 갈리면 AI로 보낸다.
       const scores = new Set<number>()
+      const score = area(1444, -22, 284, 44)
       for (const threshold of [142, 110, 175]) {
-        const value = scoreOf(area(1444, -22, 284, 44, false, threshold), digits)
+        const value = scoreOf(mask(score, false, threshold), digits)
         if (value !== undefined) scores.add(value)
       }
       return {
-        rank: Number(identify(shape(area(814, -28, 111, 56, true), 24), ranks, 0.76, 0.02)),
-        name: identify(shape(area(1058, -42, 375, 44), 48), names, 0.72, 0.04),
+        rank: Number(identify(shape(mask(area(814, -28, 111, 56), true), 24), ranks, 0.76, 0.02)),
+        name: identify(shape(mask(area(1058, -42, 375, 44)), 48), names, 0.72, 0.04),
         score: scores.size === 1 ? [...scores][0] : undefined,
       }
     })

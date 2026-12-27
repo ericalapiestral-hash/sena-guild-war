@@ -1319,6 +1319,7 @@ button.ghost:hover { background: var(--surface-2); color: var(--text); }
   color: var(--text-3);
 }
 .ocr-rank-grid .done { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-strong); }
+.ocr-rank-grid .reading { border: 1px dashed var(--accent); color: var(--accent-strong); }
 .ocr-rank-grid .gap { background: var(--danger-soft); border: 1px dashed var(--danger); color: var(--danger); }
 @media (max-width: 600px) {
   .ocr-rank-grid { grid-template-columns: repeat(10, minmax(0, 1fr)); }

@@ -2,6 +2,11 @@ import type { OcrRow } from './ocr'
 
 export const LAST_RANK = 30
 
+export type ScanCanvas = HTMLCanvasElement | OffscreenCanvas
+export function scanCanvas(): ScanCanvas {
+  return typeof document === 'undefined' ? new OffscreenCanvas(1, 1) : document.createElement('canvas')
+}
+
 // 수치가 있는 서로 다른 사람만 센다. 30위 한 줄이나 하단의 내 순위로 완료하지 않는다.
 export function scanProgress(rows: OcrRow[]) {
   const ranks = new Set<number>()
@@ -92,7 +97,7 @@ function sameRow(a: Signature, b: Signature) {
 
 // 숫자가 비슷한 한 줄만으로 중복이라고 판단하지 않는다. 스크롤 전후에 순서대로
 // 이어지는 두 줄 이상이 일치해야 같은 구간으로 본다.
-function newRowCount(lines: Signature[], seen: Set<Signature[]>) {
+function newRowCount(lines: Signature[], seen: Iterable<Signature[]>) {
   const covered = new Set<number>()
   for (const frame of seen) {
     for (let shift = 2 - lines.length; shift <= frame.length - 2; shift++) {
@@ -110,9 +115,10 @@ function newRowCount(lines: Signature[], seen: Set<Signature[]>) {
   return lines.length - covered.size
 }
 
-/** 새 줄이 세 개 모이면 읽는다. 끝 순위에 도달한 경우엔 한 줄만 바뀌어도 즉시 읽는다. */
+/** 서버 전송은 세 줄씩 묶되, 기기에서 확실히 읽은 줄과 마지막 순위는 즉시 받는다. */
 export function createRowTracker() {
   const seen = new Set<Signature[]>()
+  const missed = new Set<Signature[]>()
   let previous: Signature[] = []
   let capturedHere = false
   let settledAt = 0
@@ -125,11 +131,17 @@ export function createRowTracker() {
     if (!lines.length || capturedHere) return
     const added = newRowCount(lines, seen)
     if (!added) return
-    // 두 줄이 새로 보이면 기기에서 확실히 읽을 수 있는 경우에 한해 겹치는 줄을 더 확보한다.
-    if (!nearEnd && added < 3 && now - settledAt < 300 && !(added === 2 && readEarly?.())) return
+    const retry = [...missed].find(frame => newRowCount(lines, [frame]) <= lines.length - 2)
+    if (!retry && !nearEnd && added < 3 && now - settledAt < 300 && !readEarly?.()) return
+    if (retry) missed.delete(retry)
     capturedHere = true
     seen.add(lines)
-    return { count: lines.length, release: () => seen.delete(lines) }
+    if (seen.size > 48) seen.delete(seen.values().next().value!)
+    return { count: lines.length, release: () => {
+      seen.delete(lines)
+      missed.add(lines)
+      if (missed.size > 12) missed.delete(missed.values().next().value!)
+    } }
   }
 }
 
@@ -184,7 +196,7 @@ export function findCardLayout(data: Uint8ClampedArray, width: number, height: n
   return { right, scale: pitch / 114, top, bottom }
 }
 
-function locateBoard(probe: HTMLCanvasElement, source: HTMLCanvasElement): CardLayout | undefined {
+function locateBoard(probe: ScanCanvas, source: ScanCanvas): CardLayout | undefined {
   const w = Math.min(source.width, 960)
   const ratio = source.width / w
   const h = Math.round(source.height / ratio)
@@ -200,14 +212,14 @@ function locateBoard(probe: HTMLCanvasElement, source: HTMLCanvasElement): CardL
 }
 
 export function createScrollSampler() {
-  const probe = document.createElement('canvas')
-  const canvas = document.createElement('canvas')
+  const probe = scanCanvas()
+  const canvas = scanCanvas()
   canvas.width = WIDTH
   canvas.height = HEIGHT
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) throw new Error('화면 분석을 시작할 수 없어요.')
   const track = createRowTracker()
-  return (source: HTMLVideoElement | HTMLCanvasElement, now: number, nearEnd = false,
+  return (source: HTMLVideoElement | ScanCanvas, now: number, nearEnd = false,
     readEarly?: (centers: number[], layout?: CardLayout) => boolean) => {
     const w = 'videoWidth' in source ? source.videoWidth : source.width
     const h = 'videoHeight' in source ? source.videoHeight : source.height
