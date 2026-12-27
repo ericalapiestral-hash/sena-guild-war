@@ -2,9 +2,57 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRowTracker, scanProgress, visibleRows } from '../src/lib/rankingScan.ts'
-import { compareReadings, mergeReadings, matchName, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
+import { compareReadings, mergeReadings, matchName, OcrBatch, parseLines, rankWarnings, readServerRows } from '../src/lib/ocr.ts'
 
 const row = (name, score, rank) => ({ raw: name, readName: name, matched: name, confidence: 1, score, rank })
+
+test('서버 응답을 기다리지 않고 다음 장을 준비하되 같은 계정의 업로드에는 간격을 둔다', async () => {
+  const batch = new OcrBatch(new AbortController().signal)
+  const slow = Promise.withResolvers()
+  const starts = []
+  const read = async i => {
+    const n = await batch.prepareUpload(async () => i)
+    starts.push(performance.now())
+    return n === 1 ? slow.promise : n
+  }
+  const first = read(1)
+  const second = read(2)
+  assert.equal(await second, 2)
+  assert.ok(starts[1] - starts[0] >= 1000)
+  slow.resolve(1)
+  assert.equal(await first, 1)
+})
+
+test('한도 소진과 공유 종료는 전송 대기 중인 장도 중지한다', async () => {
+  for (const abort of [true, false]) {
+    const controller = new AbortController()
+    const batch = new OcrBatch(controller.signal)
+    await batch.prepareUpload(async () => 1)
+    const next = batch.prepareUpload(async () => 2)
+    if (abort) controller.abort()
+    else batch.localOnly = true
+    await assert.rejects(next)
+  }
+})
+
+test('여러 요청이 브라우저 판독으로 전환돼도 언어 설정은 한 장씩 바꾸고 실패 뒤에도 진행한다', async () => {
+  const batch = new OcrBatch(new AbortController().signal)
+  const gate = Promise.withResolvers()
+  const events = []
+  const first = batch.runLocal(async () => {
+    events.push(1)
+    await gate.promise
+    events.push(2)
+    throw new Error('첫 장 실패')
+  })
+  const second = batch.runLocal(async () => events.push(3))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, [1])
+  gate.resolve()
+  await assert.rejects(first, /첫 장 실패/)
+  await second
+  assert.deepEqual(events, [1, 2, 3])
+})
 
 test('겹친 화면에서 첫 결과가 같아도 두 번째 모델의 다른 점수는 확인 대상으로 남긴다', () => {
   const a = row('새벽별', 321, 1)

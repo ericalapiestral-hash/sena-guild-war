@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { mergeReadings, type OcrBatch, type OcrRow } from '../lib/ocr'
+import { MAX_PARALLEL_READS, mergeReadings, OcrBatch, type OcrRow } from '../lib/ocr'
 import { createScrollSampler, LAST_RANK, scanProgress } from '../lib/rankingScan'
 
 type ReadFrame = (file: Blob, signal: AbortSignal, batch: OcrBatch) => Promise<OcrRow[]>
@@ -17,21 +17,21 @@ async function frameOf(video: HTMLVideoElement) {
 }
 
 // 판독이 몇 초씩 걸려도 그 사이에 지나가는 행은 계속 수집한다.
-// 한 번에 한 장씩 보내고 완료·중지 시 남은 대기열과 진행 중인 요청을 모두 취소한다.
+// 응답이 도착한 순서대로 합치고 완료·중지 시 남은 대기열과 진행 중인 요청을 모두 취소한다.
 function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: OcrRow[], read: ReadFrame,
   onRows: (rows: OcrRow[]) => void, onPending: (count: number) => void, finish: (reason: string) => void) {
   const sampler = createScrollSampler()
-  const batch: OcrBatch = {}
+  const batch = new OcrBatch(signal)
   const queue: Array<{ file: Blob; count: number; release: () => void }> = []
   let merged = initial
-  let reading = false
+  let active = 0
   let capturing = false
   let failures = 0
   let lastCapture = performance.now()
 
   async function drain() {
-    if (reading) return
-    reading = true
+    if (active >= MAX_PARALLEL_READS) return
+    active++
     try {
       while (!signal.aborted && queue.length) {
         const item = queue.shift()!
@@ -51,18 +51,18 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
         }
         // 덜 읽힌 구간은 다시 스크롤해 보완할 수 있게 한다.
         if (added.length < item.count) item.release()
-        onPending(queue.length)
+        onPending(queue.length + active - 1)
       }
     } finally {
-      reading = false
-      if (signal.aborted) await batch.worker?.terminate().catch(() => {})
+      active--
+      if (signal.aborted && !active) await batch.worker?.terminate().catch(() => {})
     }
   }
 
   const tick = async () => {
     if (capturing || signal.aborted) return
     const now = performance.now()
-    if (!reading && now - lastCapture > 120_000) {
+    if (!active && now - lastCapture > 120_000) {
       finish('2분 동안 새 순위가 없어 공유를 종료했어요. 읽은 결과는 유지됩니다.')
       return
     }
@@ -77,7 +77,7 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
       if (queue.length >= 15) queue.pop()?.release()
       queue.push({ file, ...frame })
       lastCapture = now
-      onPending(queue.length + Number(reading))
+      onPending(queue.length + active)
       void drain()
     } catch {
       if (!signal.aborted) finish('게임 창을 읽을 수 없어 공유를 종료했어요. 다시 연결해 주세요.')
@@ -90,7 +90,7 @@ function watchRanking(video: HTMLVideoElement, signal: AbortSignal, initial: Ocr
   signal.addEventListener('abort', () => {
     window.clearInterval(timer)
     queue.length = 0
-    if (!reading) void batch.worker?.terminate().catch(() => {})
+    if (!active) void batch.worker?.terminate().catch(() => {})
   }, { once: true })
   void tick()
 }
@@ -168,12 +168,13 @@ export function ScoreScreenCapture({ busy, rows, onRead, onRows, onActive }: {
           {phase === 'sharing' && <>
             <p className="muted">
               {pending ? `${pending}장 처리 중 · ` : ''}
-              {progress.gaps.length ? `빠진 순위 ${progress.gaps.join(', ')}위 구간을 다시 보여 주세요.`
+              {pending && progress.ranks.has(LAST_RANK) ? '30위까지 도착했어요. 남은 판독을 기다려 주세요.'
+                : !pending && progress.gaps.length ? `빠진 순위 ${progress.gaps.join(', ')}위 구간을 다시 보여 주세요.`
                 : '순위표를 천천히 내리세요. 1~30위를 모두 읽으면 공유가 종료됩니다.'}
             </p>
             {progress.numbered && <div className="ocr-rank-grid" aria-label="읽은 순위">
               {Array.from({ length: LAST_RANK }, (_, i) => i + 1).map(rank => (
-                <span key={rank} className={progress.ranks.has(rank) ? 'done' : progress.gaps.includes(rank) ? 'gap' : ''}>
+                <span key={rank} className={progress.ranks.has(rank) ? 'done' : !pending && progress.gaps.includes(rank) ? 'gap' : ''}>
                   {rank}
                 </span>
               ))}

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Modal } from './Modal'
 import { ScoreScreenCapture } from './ScoreScreenCapture'
-import { matchName, mergeReadings, rankWarnings, readImage, type OcrBatch, type OcrRow, type OcrSource } from '../lib/ocr'
+import { matchName, MAX_PARALLEL_READS, mergeReadings, rankWarnings, readImage, OcrBatch, type OcrRow, type OcrSource } from '../lib/ocr'
 
 const sourceNames: Record<OcrSource, string> = {
   dual: 'AI 교차 판독',
@@ -112,7 +112,7 @@ export function ScoreImport({
     return result.rows
   }
 
-  // 한 번에 한 장만 메모리에 풀고 업로드한다. 창을 닫으면 남은 장과 브라우저 재시도도 취소한다.
+  // 원본은 한 장씩 준비하고 서버 판독은 겹쳐 진행한다. 비교·미리보기 순서는 파일 선택 순서를 따른다.
   async function runMany(files: Blob[]) {
     if (running.current || scanning) return
     const images = files.filter(file => file.type.startsWith('image/'))
@@ -122,47 +122,69 @@ export function ScoreImport({
     const { signal } = controller
     const failures: number[] = []
     const seen = new Set<string>()
-    const batch: OcrBatch = {}
+    const batch = new OcrBatch(signal)
+    const active = new Set<Promise<void>>()
+    const results: Awaited<ReturnType<typeof readImage>>[] = []
+    const fractions = images.map(() => 0)
+    function update(i: number, fraction: number, message: string) {
+      if (signal.aborted) return
+      fractions[i] = Math.max(fractions[i], fraction)
+      setProgress(fractions.reduce((sum, n) => sum + n, 0) / images.length)
+      setStatus(images.length === 1 ? message
+        : `${fractions.filter(n => n === 1).length}/${images.length}장 완료 · ${message}`)
+    }
+    async function readOne(i: number) {
+      try {
+        const result = await readImage(images[i], candidates, p => update(i, p.progress, p.status),
+          metric, { mode: verify ? 'verify' : 'single', signal, batch })
+        if (result.rows.length) results[i] = result
+        else failures.push(i + 1)
+      } catch {
+        failures.push(i + 1)
+      } finally {
+        update(i, 1, '판독 중')
+      }
+    }
     setBusy(true)
     setError('')
     setOnlyReview(false)
     try {
       for (const [i, file] of images.entries()) {
+        if (active.size >= MAX_PARALLEL_READS) await Promise.race(active)
         if (signal.aborted) return
-        const prefix = images.length > 1 ? `${i + 1}/${images.length}장 · ` : ''
-        setProgress(i / images.length)
-        setStatus(prefix + '준비 중')
+        update(i, 0, '준비 중')
         try {
           // 파일명이 다른 동일 캡처도 한 묶음에서 한 번만 읽는다.
           if (images.length > 1 && crypto.subtle) {
             const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
             const key = new Uint8Array(digest).join('.')
-            if (seen.has(key)) continue
+            if (seen.has(key)) {
+              update(i, 1, '중복 제외')
+              continue
+            }
             seen.add(key)
           }
           if (signal.aborted) return
-          const result = await readImage(file, candidates, p => {
-            if (signal.aborted) return
-            setProgress((i + p.progress) / images.length)
-            setStatus(prefix + p.status)
-          }, metric, { mode: verify ? 'verify' : 'single', signal, batch })
-          if (signal.aborted) return
-          if (result.rows.length === 0) {
-            failures.push(i + 1)
-            continue
-          }
-          recordCapture(file, result)
-          setRows(prev => mergeReadings(prev ?? [], result.rows))
+          const task = readOne(i).finally(() => active.delete(task))
+          active.add(task)
         } catch {
-          if (signal.aborted) return
           failures.push(i + 1)
+          update(i, 1, '판독 중')
         }
       }
+      await Promise.all(active)
+      if (signal.aborted) return
+      results.forEach((result, i) => {
+        recordCapture(images[i], result)
+        setRows(prev => mergeReadings(prev ?? [], result.rows))
+      })
       if (failures.length) {
+        failures.sort((a, b) => a - b)
         const which = images.length > 1 ? `${failures.join(', ')}번째 이미지에서 ` : ''
         setError(`${which}순위표를 읽지 못했어요. 닉네임과 숫자가 보이도록 다시 캡처해 주세요.`)
       }
     } finally {
+      if (signal.aborted) await Promise.allSettled(active)
       await batch.worker?.terminate().catch(() => {})
       running.current = null
       if (!signal.aborted) setBusy(false)

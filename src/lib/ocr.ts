@@ -45,10 +45,67 @@ export interface OcrRow {
 export type OcrMode = 'single' | 'verify'
 export type OcrSource = 'dual' | 'single' | 'fallback' | 'limit' | 'local'
 
-/** 순서대로 읽는 한 묶음 안에서만 언어 데이터를 재사용한다. */
-export interface OcrBatch {
+export const MAX_PARALLEL_READS = 4
+
+// 앞 작업이 실패해도 다음 장은 진행한다. 무거운 이미지 변환과 언어 설정 변경에만 쓴다.
+function serial() {
+  let tail = Promise.resolve()
+  return <T>(job: () => Promise<T>) => {
+    const next = tail.then(job)
+    tail = next.then(() => {}, () => {})
+    return next
+  }
+}
+
+export class OcrBatch {
   worker?: import('tesseract.js').Worker
-  localOnly?: boolean
+  localOnly = false
+  private readonly signal: AbortSignal
+  private readonly prepare = serial()
+  private readonly local = serial()
+  private nextUpload = 0
+
+  constructor(signal: AbortSignal) {
+    this.signal = signal
+  }
+
+  // 서버는 요청마다 같은 계정의 일일 한도를 KV에 쓴다. 전송 시작만 1초 이상
+  // 띄우고, 직전 장의 AI 응답을 기다리는 동안 다음 장을 준비한다.
+  prepareUpload<T>(convert: () => Promise<T>) {
+    return this.prepare(async () => {
+      this.checkUpload()
+      const image = await convert()
+      this.checkUpload()
+      const delay = this.nextUpload - performance.now()
+      if (delay > 0) {
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer)
+            this.signal.removeEventListener('abort', done)
+            resolve()
+          }
+          const timer = setTimeout(done, delay)
+          this.signal.addEventListener('abort', done, { once: true })
+        })
+        this.checkUpload()
+      }
+      this.nextUpload = performance.now() + 1100
+      return image
+    })
+  }
+
+  private checkUpload() {
+    this.signal.throwIfAborted()
+    if (this.localOnly) throw new Error('브라우저 판독으로 전환')
+  }
+
+  // 여러 응답이 동시에 실패해도 Tesseract 한 인스턴스의 언어·숫자 설정을 공유한다.
+  runLocal<T>(read: () => Promise<T>) {
+    return this.local(() => {
+      this.signal.throwIfAborted()
+      return read()
+    })
+  }
 }
 
 interface OcrOptions {
@@ -654,7 +711,8 @@ async function readImageApi(
   const base = (WORKER_URL || '').replace(/\/+$/, '')
   if (!base) throw new Error('서버 주소가 없어요')
   onProgress?.({ progress: 0.15, status: '이미지 준비 중' })
-  const { b64, mime, cardCount } = await toUploadBlob(file)
+  const { b64, mime, cardCount } = await (batch
+    ? batch.prepareUpload(() => toUploadBlob(file)) : toUploadBlob(file))
   signal?.throwIfAborted()
   onProgress?.({ progress: 0.35, status: mode === 'verify' ? 'AI 교차 판독 중' : 'AI 판독 중' })
   const ctrl = new AbortController()
@@ -707,7 +765,9 @@ export async function readImage(
     }
   }
   onProgress?.({ progress: 0, status: '브라우저에서 직접 읽는 중' })
-  const result = await readImageLocal(file, roster, onProgress, options)
+  const read = () => readImageLocal(file, roster, onProgress, options)
+  const result = await (options.batch ? options.batch.runLocal(read) : read())
+  options.signal?.throwIfAborted()
   const total = metric === '점수'
     ? result.text.match(/길\s*드\s*점\s*수[ \t:·]*([\d][\d,.]*)/)?.[1] : undefined
   const guildScore = total ? parseScore(total) : undefined
